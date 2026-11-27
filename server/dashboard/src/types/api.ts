@@ -78,8 +78,7 @@ export interface ApiRequestLog {
   /** What the operation stored or found, abbreviated, for the row's expand. Null when the
    *  operation has no per-item detail (`IMPORT`, `RESET`) or predates the column. */
   result_summary?: RequestResultSummary | null;
-  /** Where the time went. Null for the paths that never call a model (reads, deletes) and for
-   *  operations that ran outside a timed scope. */
+  /** Where the time went. Null for operations that ran outside a timed scope. */
   stages?: RequestStages | null;
 }
 
@@ -104,6 +103,13 @@ export interface RequestStages {
   embed_ms: number;
   classify_ms: number;
   other_ms: number;
+  /** SEARCH only, and only since the four-way split shipped; older rows have none of these. */
+  lock_wait_ms?: number;
+  knn_ms?: number;
+  fts_ms?: number;
+  exact_scan_ms?: number;
+  exact_scan?: boolean | null;
+  exact_scan_reason?: string | null;
 }
 
 /** One ADD that stored nothing and kept its input, so it can be retried. */

@@ -32,7 +32,7 @@ type RequestLog = {
   failedAddId: number | null;
   /** What the operation stored or found, abbreviated, for the row's expand. */
   resultSummary: RequestResultSummary | null;
-  /** Where the time went, when the operation called a model at all. */
+  /** Where the time went, when the operation recorded stage timings. */
   stages: RequestStages | null;
 };
 
@@ -96,6 +96,14 @@ const KIND_HINTS: Record<string, string> = {
     "没能连上上游：检查网络、代理和 Base URL 是否可达。原文已暂存，可在「记忆」页重试。",
 };
 
+const SCAN_REASON_LABELS: Record<string, string> = {
+  knn_page_short: "KNN 候选不足",
+};
+
+const SCAN_REASON_HINTS: Record<string, string> = {
+  knn_page_short: "KNN 返回的候选数量不足，因此使用全表距离计算补齐结果。",
+};
+
 const REQUEST_LOG_LIMIT = 200;
 const PAGE_SIZE = 20;
 
@@ -150,14 +158,63 @@ const normalizeLog = (entry: ApiRequestLog): RequestLog => {
   };
 };
 
+type StageKey =
+  | "llm_ms"
+  | "embed_ms"
+  | "classify_ms"
+  | "lock_wait_ms"
+  | "knn_ms"
+  | "exact_scan_ms"
+  | "fts_ms"
+  | "other_ms";
+
+const SEARCH_STAGE_KEYS: StageKey[] = [
+  "lock_wait_ms",
+  "knn_ms",
+  "fts_ms",
+  "exact_scan_ms",
+];
+
 /// The labels of the stages, in the order they run, with the colour of their bar. `other` is
-/// what is left of the operation: the vector insert, the history write, the waits between them.
-const STAGES: { key: keyof RequestStages; label: string; bar: string }[] = [
+/// what remains after all of the measured stages have been deducted.
+const STAGES: { key: StageKey; label: string; bar: string }[] = [
   { key: "llm_ms", label: "模型抽取", bar: "bg-emerald-500" },
   { key: "embed_ms", label: "嵌入", bar: "bg-sky-500" },
   { key: "classify_ms", label: "分类", bar: "bg-violet-500" },
+  { key: "lock_wait_ms", label: "等锁", bar: "bg-amber-500" },
+  { key: "knn_ms", label: "向量检索", bar: "bg-cyan-500" },
+  { key: "exact_scan_ms", label: "全表回退", bar: "bg-rose-500" },
+  { key: "fts_ms", label: "关键词检索", bar: "bg-indigo-500" },
   { key: "other_ms", label: "其他", bar: "bg-neutral-400" },
 ];
+
+function ExactScanStatus({ stages }: { stages: RequestStages }) {
+  if (stages.exact_scan === true) {
+    const reason = stages.exact_scan_reason;
+    const label = reason
+      ? (SCAN_REASON_LABELS[reason] ?? reason)
+      : "未记录原因";
+    return (
+      <Badge
+        variant="outline"
+        data-testid="exact-scan-status"
+        className="border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-900/40 dark:bg-amber-950/40 dark:text-amber-300"
+        title={reason ? (SCAN_REASON_HINTS[reason] ?? reason) : undefined}
+      >
+        全表回退 · {label}
+      </Badge>
+    );
+  }
+
+  return (
+    <p
+      className="text-xs text-onSurface-default-tertiary"
+      data-testid="exact-scan-status"
+    >
+      {stages.exact_scan === false ? "未触发全表回退" : "全表回退：未记录"}
+    </p>
+  );
+}
 
 /// Where the operation's time went, as one stacked bar plus a line per stage.
 ///
@@ -167,11 +224,22 @@ const STAGES: { key: keyof RequestStages; label: string; bar: string }[] = [
 function StageBreakdown({
   stages,
   total,
+  operation,
 }: {
   stages: RequestStages;
   total: number;
+  operation: string;
 }) {
-  const sum = STAGES.reduce((acc, s) => acc + (stages[s.key] ?? 0), 0);
+  const showSearchStages =
+    operation.toUpperCase() === "SEARCH" &&
+    SEARCH_STAGE_KEYS.some((key) => typeof stages[key] === "number");
+  const visibleStages = showSearchStages
+    ? STAGES
+    : STAGES.filter((stage) => !SEARCH_STAGE_KEYS.includes(stage.key));
+  const sum = visibleStages.reduce(
+    (acc, stage) => acc + (stages[stage.key] ?? 0),
+    0,
+  );
   // Percentages of the measured time, not of the wall clock: the stages are a breakdown of what
   // was measured, and the two differ by the bookkeeping around them.
   const scale = sum > 0 ? sum : 1;
@@ -182,7 +250,7 @@ function StageBreakdown({
         <span className="tabular-nums">{Math.round(total)} ms</span>
       </div>
       <div className="flex h-2 w-full overflow-hidden rounded-full bg-surface-default-secondary">
-        {STAGES.map((stage) => {
+        {visibleStages.map((stage) => {
           const ms = stages[stage.key] ?? 0;
           if (ms <= 0) return null;
           return (
@@ -196,8 +264,14 @@ function StageBreakdown({
         })}
       </div>
       <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-onSurface-default-secondary">
-        {STAGES.map((stage) => (
-          <span key={stage.key} className="flex items-center gap-1.5">
+        {visibleStages.map((stage) => (
+          <span
+            key={stage.key}
+            className="flex items-center gap-1.5"
+            title={
+              stage.key === "other_ms" ? "扣除以上各段后的剩余" : undefined
+            }
+          >
             <span className={`size-2 rounded-full ${stage.bar}`} />
             {stage.label}
             <span
@@ -209,6 +283,18 @@ function StageBreakdown({
           </span>
         ))}
       </div>
+      {showSearchStages && (
+        <div className="space-y-1">
+          <p
+            className="text-xs text-onSurface-default-tertiary"
+            data-testid="search-stage-note"
+          >
+            等锁 / 向量检索 / 全表回退 / 关键词检索
+            已从「其他」中拆出，各段互不重叠。
+          </p>
+          <ExactScanStatus stages={stages} />
+        </div>
+      )}
     </div>
   );
 }
@@ -271,10 +357,14 @@ function RequestDetail({ row }: { row: RequestLog }) {
         </p>
       )}
       {row.stages ? (
-        <StageBreakdown stages={row.stages} total={row.latencyMs} />
+        <StageBreakdown
+          stages={row.stages}
+          total={row.latencyMs}
+          operation={row.operation}
+        />
       ) : (
         <p className="text-xs text-onSurface-default-tertiary">
-          这次操作没有调用模型，因此没有分阶段耗时。
+          这次操作没有记录分阶段耗时。
         </p>
       )}
     </div>
