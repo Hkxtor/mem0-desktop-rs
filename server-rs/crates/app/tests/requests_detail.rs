@@ -16,6 +16,8 @@ use axum::extract::State;
 use axum::http::{HeaderMap, Request, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
+use mem0_core::traits::VectorStore;
+use mem0_core::types::{JsonMap, VectorRecord};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -266,6 +268,45 @@ async fn a_search_row_expands_to_hits_with_their_scores() {
     let score = items[0]["score"].as_f64().expect("a hit carries a score");
     // Three decimals, not the float's full tail.
     assert_eq!(score, (score * 1000.0).round() / 1000.0);
+
+    let stages = row["stages"]
+        .as_object()
+        .unwrap_or_else(|| panic!("search timings must reach /requests: {row}"));
+    for key in [
+        "lock_wait_ms",
+        "knn_ms",
+        "fts_ms",
+        "exact_scan_ms",
+        "exact_scan",
+        "exact_scan_reason",
+    ] {
+        assert!(stages.contains_key(key), "missing {key}: {row}");
+    }
+    assert!(stages["lock_wait_ms"].as_f64().unwrap() >= 0.0);
+    assert!(stages["knn_ms"].as_f64().unwrap() >= 0.0);
+    assert!(stages["fts_ms"].as_f64().unwrap() >= 0.0);
+    assert_eq!(stages["exact_scan_ms"], 0.0);
+    assert_eq!(stages["exact_scan"], false);
+    assert!(stages["exact_scan_reason"].is_null());
+
+    let accounted = [
+        "llm_ms",
+        "embed_ms",
+        "classify_ms",
+        "lock_wait_ms",
+        "knn_ms",
+        "fts_ms",
+        "exact_scan_ms",
+        "other_ms",
+    ]
+    .into_iter()
+    .map(|key| stages[key].as_f64().unwrap())
+    .sum::<f64>();
+    let total = row["latency_ms"].as_f64().unwrap();
+    assert!(
+        accounted <= total + 1.0,
+        "rounded stages {stages:?} overrun the {total}ms total"
+    );
 }
 
 #[tokio::test]
@@ -497,4 +538,99 @@ async fn two_adds_in_flight_at_once_keep_their_own_stages() {
             "an add must report its own wait, not the other add's as well: {row}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_search_stages_do_not_overlap() {
+    let _serial = gate();
+    let (up, base) = start().await;
+    let app = app();
+    let seeded = vector_sqlitevec::build(app.dir.path(), "mem0", 10).expect("seed store");
+    let records = (0..3_000)
+        .map(|i| {
+            let mut payload = JsonMap::new();
+            payload.insert("user_id".into(), json!("u"));
+            payload.insert("data".into(), json!(format!("seed fact {i}")));
+            payload.insert("text_lemmatized".into(), json!("seed fact"));
+            if i < 7 {
+                payload.insert("tag".into(), json!("rare-tag"));
+            }
+            VectorRecord {
+                id: format!("seed-{i}"),
+                vector: vec![(i + 1) as f32 / 3_000.0; 10],
+                payload,
+            }
+        })
+        .collect();
+    seeded.insert(records).await.expect("seed records");
+    drop(seeded);
+    configure(&app.router, &base).await;
+    *up.embed_delay_ms.lock().unwrap() = 150;
+
+    let request = json!({
+        "query": "seed",
+        "user_id": "u",
+        "filters": {"tag": "rare-tag"},
+        "top_k": 50,
+    });
+    let first = tokio::spawn({
+        let router = app.router.clone();
+        let request = request.clone();
+        async move { call(&router, "POST", "/search", Some(request)).await }
+    });
+    let second = tokio::spawn({
+        let router = app.router.clone();
+        async move { call(&router, "POST", "/search", Some(request)).await }
+    });
+    let ((first_status, first_body), (second_status, second_body)) =
+        (first.await.unwrap(), second.await.unwrap());
+    assert_eq!(first_status, StatusCode::OK, "{first_body}");
+    assert_eq!(second_status, StatusCode::OK, "{second_body}");
+    let ids = |body: &Value| {
+        body["results"]
+            .as_array()
+            .expect("search results")
+            .iter()
+            .map(|item| item["id"].as_str().expect("result id").to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&first_body), ids(&second_body));
+
+    let (status, body) = call(&app.router, "GET", "/requests", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let searches: Vec<Value> = body
+        .as_array()
+        .expect("request rows")
+        .iter()
+        .filter(|row| row["operation"] == "SEARCH")
+        .cloned()
+        .collect();
+    assert_eq!(searches.len(), 2, "both searches were measured: {body}");
+    for row in &searches {
+        let stages = row["stages"].as_object().expect("search stages");
+        for key in [
+            "llm_ms",
+            "embed_ms",
+            "classify_ms",
+            "lock_wait_ms",
+            "knn_ms",
+            "fts_ms",
+            "exact_scan_ms",
+            "other_ms",
+        ] {
+            assert!(
+                stages[key].as_f64().is_some_and(|value| value >= 0.0),
+                "{key} must be non-negative: {row}"
+            );
+        }
+        assert_eq!(stages["exact_scan"], true, "fallback was seeded: {row}");
+        assert_eq!(stages["exact_scan_reason"], "knn_page_short");
+        let accounted = stages.values().filter_map(Value::as_f64).sum::<f64>();
+        assert!(
+            accounted <= row["latency_ms"].as_f64().unwrap() + 1.0,
+            "stages {stages:?} overrun the total: {row}"
+        );
+    }
+    // Whether the two operations overlap on the mutex is scheduler-dependent. The Store
+    // tests cover that wait deterministically; this test keeps the request-level invariants.
 }

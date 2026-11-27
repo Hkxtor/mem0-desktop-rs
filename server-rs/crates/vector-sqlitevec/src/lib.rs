@@ -9,6 +9,7 @@
 pub mod expiry;
 pub mod filters_sql;
 pub mod fts;
+pub mod search_timing;
 pub mod store;
 
 use std::path::Path;
@@ -58,6 +59,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
 /// the desktop app is single-writer by design (the single-instance lock enforces it).
 pub type SharedConn = Mutex<Connection>;
 
+pub use search_timing::{SearchObserver, SearchTimings, EXACT_SCAN_KNN_PAGE_SHORT};
 pub use store::SqliteVecStore;
 
 /// Build a store over `{data_dir}/vectors.db`, collection `collection`, `dims`-wide vectors.

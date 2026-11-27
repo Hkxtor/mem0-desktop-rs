@@ -26,6 +26,7 @@ use std::time::Instant;
 
 use mem0::{Embedder, GenerateOptions, Llm, MemoryAction, Message, Result};
 use serde_json::{json, Value};
+use vector_sqlitevec::SearchTimings;
 
 /// Time attributed to each stage of one operation, in milliseconds.
 #[derive(Debug, Clone, Copy, Default)]
@@ -33,6 +34,12 @@ pub struct StageTimers {
     pub llm_ms: f64,
     pub embed_ms: f64,
     pub classify_ms: f64,
+    pub lock_wait_ms: f64,
+    pub knn_ms: f64,
+    pub fts_ms: f64,
+    pub exact_scan_ms: f64,
+    pub exact_scan: bool,
+    pub exact_scan_reason: Option<&'static str>,
 }
 
 tokio::task_local! {
@@ -66,16 +73,30 @@ pub fn add_embed_ms(ms: f64) {
     add(|t| t.embed_ms += ms);
 }
 
+/// Add one vector-store snapshot without overwriting an earlier KNN or FTS snapshot.
+pub fn add_search_timings(timings: &SearchTimings) {
+    add(|t| {
+        t.lock_wait_ms += timings.lock_wait_ms;
+        t.knn_ms += timings.knn_ms;
+        t.fts_ms += timings.fts_ms;
+        t.exact_scan_ms += timings.exact_scan_ms;
+        t.exact_scan |= timings.exact_scan;
+        if t.exact_scan_reason.is_none() {
+            t.exact_scan_reason = timings.exact_scan_reason;
+        }
+    });
+}
+
 /// Run an operation body with a fresh counter and report where its time went.
 ///
 /// The returned `stages` is JSON ready for the column, or `None` when nothing was recorded — a
 /// read or a delete never calls a model, and a breakdown that is entirely "other" says less than
 /// the total already does.
 ///
-/// `other_ms` is what is left of this body's own wall clock: the vector store's insert, the
-/// history write, and the mutex waits between them. It is clamped at zero because the pieces are
-/// measured on slightly different clocks and rounding can make the sum exceed the whole by a
-/// fraction of a millisecond.
+/// `other_ms` is what is left of this body's own wall clock after client calls and the four
+/// vector-search segments. It covers work such as uninstrumented vector-store writes and history
+/// writes. It is clamped at zero because the pieces are measured on slightly different clocks and
+/// rounding can make the sum exceed the whole by a fraction of a millisecond.
 pub async fn measure<F, T>(body: F) -> (T, Option<Value>)
 where
     F: Future<Output = T>,
@@ -85,19 +106,46 @@ where
     let out = STAGES.scope(timers.clone(), body).await;
     let total_ms = millis(started);
     let stages = timers.lock().map(|t| *t).unwrap_or_default();
-    if stages.llm_ms == 0.0 && stages.embed_ms == 0.0 && stages.classify_ms == 0.0 {
+    if stages.llm_ms == 0.0
+        && stages.embed_ms == 0.0
+        && stages.classify_ms == 0.0
+        && stages.lock_wait_ms == 0.0
+        && stages.knn_ms == 0.0
+        && stages.fts_ms == 0.0
+        && stages.exact_scan_ms == 0.0
+        && !stages.exact_scan
+        && stages.exact_scan_reason.is_none()
+    {
         return (out, None);
     }
-    let other_ms = (total_ms - stages.llm_ms - stages.embed_ms - stages.classify_ms).max(0.0);
+    let other_ms = other_ms(total_ms, &stages);
     (
         out,
         Some(json!({
             "llm_ms": round(stages.llm_ms),
             "embed_ms": round(stages.embed_ms),
             "classify_ms": round(stages.classify_ms),
+            "lock_wait_ms": round(stages.lock_wait_ms),
+            "knn_ms": round(stages.knn_ms),
+            "fts_ms": round(stages.fts_ms),
+            "exact_scan_ms": round(stages.exact_scan_ms),
+            "exact_scan": stages.exact_scan,
+            "exact_scan_reason": stages.exact_scan_reason,
             "other_ms": round(other_ms),
         })),
     )
+}
+
+fn other_ms(total_ms: f64, stages: &StageTimers) -> f64 {
+    (total_ms
+        - stages.llm_ms
+        - stages.embed_ms
+        - stages.classify_ms
+        - stages.lock_wait_ms
+        - stages.knn_ms
+        - stages.fts_ms
+        - stages.exact_scan_ms)
+        .max(0.0)
 }
 
 /// One decimal: milliseconds with more precision than that are noise from the clock, and the
@@ -193,6 +241,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn search_snapshots_accumulate_without_leaking_into_the_next_operation() {
+        let vector = SearchTimings {
+            lock_wait_ms: 1.0,
+            knn_ms: 2.0,
+            exact_scan_ms: 1.0,
+            exact_scan: true,
+            exact_scan_reason: Some(vector_sqlitevec::EXACT_SCAN_KNN_PAGE_SHORT),
+            ..SearchTimings::default()
+        };
+        let keyword = SearchTimings {
+            lock_wait_ms: 0.5,
+            fts_ms: 1.5,
+            ..SearchTimings::default()
+        };
+        let (_, stages) = measure(async {
+            sleep_ms(30).await;
+            add_search_timings(&vector);
+            add_search_timings(&keyword);
+        })
+        .await;
+        let stages = stages.expect("search stages were recorded");
+        assert_eq!(stages["lock_wait_ms"], 1.5);
+        assert_eq!(stages["knn_ms"], 2.0);
+        assert_eq!(stages["fts_ms"], 1.5);
+        assert_eq!(stages["exact_scan_ms"], 1.0);
+        assert_eq!(stages["exact_scan"], true);
+        assert_eq!(
+            stages["exact_scan_reason"].as_str(),
+            Some(vector_sqlitevec::EXACT_SCAN_KNN_PAGE_SHORT)
+        );
+        assert!(stages["other_ms"].as_f64().unwrap() > 0.0);
+
+        let (_, next) = measure(async {}).await;
+        assert!(next.is_none(), "a fresh operation must start at zero");
+    }
+
+    #[test]
+    fn other_time_subtracts_every_search_stage_once() {
+        let stages = StageTimers {
+            llm_ms: 10.0,
+            embed_ms: 5.0,
+            classify_ms: 1.0,
+            lock_wait_ms: 2.0,
+            knn_ms: 3.0,
+            fts_ms: 4.0,
+            exact_scan_ms: 5.0,
+            exact_scan: true,
+            exact_scan_reason: Some(vector_sqlitevec::EXACT_SCAN_KNN_PAGE_SHORT),
+        };
+        assert_eq!(other_ms(50.0, &stages), 20.0);
+        assert_eq!(other_ms(1.0, &stages), 0.0);
+    }
+
+    #[tokio::test]
     async fn a_body_that_never_calls_a_model_reports_nothing() {
         let (out, stages) = measure(async {
             sleep_ms(5).await;
@@ -212,6 +314,10 @@ mod tests {
         // worker call the same wrapped clients with nothing measuring them.
         add_llm_ms(100.0);
         add_embed_ms(100.0);
+        add_search_timings(&SearchTimings {
+            lock_wait_ms: 100.0,
+            ..SearchTimings::default()
+        });
     }
 
     #[tokio::test]

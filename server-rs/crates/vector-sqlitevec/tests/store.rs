@@ -5,10 +5,11 @@
 //! with top_k=50 must return exactly those 7 — not a truncated/approximate page.
 
 use mem0_core::traits::VectorStore;
-use mem0_core::types::{JsonMap, VectorRecord};
+use mem0_core::types::{JsonMap, SearchHit, VectorRecord};
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use vector_sqlitevec::{build, open_db, SqliteVecStore};
+use std::sync::{Arc, Mutex};
+use vector_sqlitevec::{build, open_db, SearchTimings, SqliteVecStore, EXACT_SCAN_KNN_PAGE_SHORT};
 
 fn tmp_db(tag: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -49,6 +50,30 @@ fn payload(user: &str, text: &str) -> JsonMap {
     m.insert("user_id".into(), Value::String(user.into()));
     m.insert("data".into(), Value::String(text.into()));
     m
+}
+
+fn with_timing_observer(store: SqliteVecStore) -> (SqliteVecStore, Arc<Mutex<Vec<SearchTimings>>>) {
+    let timings = Arc::new(Mutex::new(Vec::new()));
+    let observed = timings.clone();
+    let store = store.with_search_observer(move |timing| {
+        observed.lock().expect("timing snapshots").push(*timing);
+    });
+    (store, timings)
+}
+
+fn assert_same_hits(expected: &[SearchHit], actual: &[SearchHit]) {
+    assert_eq!(expected.len(), actual.len(), "hit count changed");
+    for (expected, actual) in expected.iter().zip(actual) {
+        assert_eq!(expected.id, actual.id, "hit order changed");
+        assert!(
+            (expected.score - actual.score).abs() < 1e-6,
+            "score changed for {}: {} vs {}",
+            expected.id,
+            expected.score,
+            actual.score
+        );
+        assert_eq!(expected.payload, actual.payload, "payload changed");
+    }
 }
 
 #[tokio::test]
@@ -136,6 +161,7 @@ async fn full_lifecycle() {
 #[tokio::test]
 async fn filter_search_is_exact_not_approximate() {
     let (_dir, store) = store("exact", 16);
+    let (store, timings) = with_timing_observer(store);
     let dims = 16;
 
     let mut records = Vec::new();
@@ -165,6 +191,16 @@ async fn filter_search_is_exact_not_approximate() {
     assert!(hits
         .iter()
         .all(|h| h.payload.get("user_id").and_then(|v| v.as_str()) == Some("rare")));
+    {
+        let snapshots = timings.lock().expect("timing snapshots");
+        assert_eq!(snapshots.len(), 1, "one vector search emits one snapshot");
+        let timing = snapshots[0];
+        assert!(timing.knn_ms > 0.0, "KNN execution must be measured");
+        assert_eq!(timing.fts_ms, 0.0);
+        assert_eq!(timing.exact_scan_ms, 0.0);
+        assert!(!timing.exact_scan);
+        assert_eq!(timing.exact_scan_reason, None);
+    }
 
     // (b) non-scope filter (payload JSON only): forces the exact-scan fallback path and
     // must still return all matches, not top_k of them.
@@ -186,6 +222,136 @@ async fn filter_search_is_exact_not_approximate() {
         "non-scope filter must also return all 7 matches via exact fallback (got {})",
         hits2.len()
     );
+    let snapshots = timings.lock().expect("timing snapshots");
+    assert_eq!(snapshots.len(), 2, "each vector search emits once");
+    let timing = snapshots[1];
+    assert!(timing.knn_ms > 0.0, "the discarded KNN page still ran");
+    assert!(
+        timing.exact_scan_ms > 0.0,
+        "the exact fallback must be measured separately"
+    );
+    assert!(timing.exact_scan);
+    assert_eq!(timing.exact_scan_reason, Some(EXACT_SCAN_KNN_PAGE_SHORT));
+}
+
+#[tokio::test]
+async fn observer_does_not_change_search_results_or_errors() {
+    let (_dir, path) = tmp_db("observer-equivalence");
+    let writer = SqliteVecStore::new(open_db(&path).expect("open writer"), "memories", 8)
+        .expect("new writer");
+    let records = (0..100)
+        .map(|i| {
+            let mut document = payload("common", &format!("coffee fact {i}"));
+            document.insert(
+                "text_lemmatized".into(),
+                Value::String("coffee fact".into()),
+            );
+            if i < 7 {
+                document.insert("tag".into(), Value::String("rare-tag".into()));
+            }
+            record(&format!("m{i}"), i + 1, 8, document)
+        })
+        .collect();
+    writer.insert(records).await.expect("insert records");
+    drop(writer);
+
+    let plain =
+        SqliteVecStore::new(open_db(&path).expect("open plain"), "memories", 8).expect("new plain");
+    let observed = SqliteVecStore::new(open_db(&path).expect("open observed"), "memories", 8)
+        .expect("new observed");
+    let (observed, timings) = with_timing_observer(observed);
+    let query = vec(42, 8);
+
+    let plain_hits = plain
+        .search("q", &query, 10, &JsonMap::new())
+        .await
+        .expect("plain search");
+    let observed_hits = observed
+        .search("q", &query, 10, &JsonMap::new())
+        .await
+        .expect("observed search");
+    assert_same_hits(&plain_hits, &observed_hits);
+
+    let filters = json!({"tag": "rare-tag"}).as_object().unwrap().clone();
+    let plain_hits = plain
+        .search("q", &query, 50, &filters)
+        .await
+        .expect("plain fallback");
+    let observed_hits = observed
+        .search("q", &query, 50, &filters)
+        .await
+        .expect("observed fallback");
+    assert_same_hits(&plain_hits, &observed_hits);
+
+    let plain_hits = plain
+        .keyword_search("coffee", 10, &JsonMap::new())
+        .await
+        .expect("plain FTS");
+    let observed_hits = observed
+        .keyword_search("coffee", 10, &JsonMap::new())
+        .await
+        .expect("observed FTS");
+    match (plain_hits, observed_hits) {
+        (Some(expected), Some(actual)) => assert_same_hits(&expected, &actual),
+        (None, None) => {}
+        (expected, actual) => panic!("FTS support changed: {expected:?} vs {actual:?}"),
+    }
+    assert_eq!(timings.lock().expect("timing snapshots").len(), 3);
+
+    let connection = open_db(&path).expect("open corruption connection");
+    connection
+        .execute(
+            "UPDATE memories SET payload = 'not json' WHERE memory_id = 'm0'",
+            [],
+        )
+        .expect("corrupt test payload");
+    drop(connection);
+    let plain_error = plain
+        .search("q", &query, 10, &JsonMap::new())
+        .await
+        .expect_err("plain invalid payload must fail");
+    let observed_error = observed
+        .search("q", &query, 10, &JsonMap::new())
+        .await
+        .expect_err("observed invalid payload must fail");
+    assert_eq!(plain_error.to_string(), observed_error.to_string());
+}
+
+#[tokio::test]
+async fn vector_and_keyword_searches_emit_distinct_snapshots() {
+    let (_dir, store) = store("search-timings", 8);
+    let (store, timings) = with_timing_observer(store);
+    let mut document = payload("alice", "likes coffee");
+    document.insert(
+        "text_lemmatized".into(),
+        Value::String("like coffee".into()),
+    );
+    store
+        .insert(vec![record("m1", 1, 8, document)])
+        .await
+        .expect("insert");
+
+    store
+        .search("q", &vec(1, 8), 10, &JsonMap::new())
+        .await
+        .expect("vector search");
+    store
+        .keyword_search("coffee", 10, &JsonMap::new())
+        .await
+        .expect("keyword search");
+
+    let snapshots = timings.lock().expect("timing snapshots");
+    assert_eq!(
+        snapshots.len(),
+        2,
+        "vector and keyword searches each emit exactly once"
+    );
+    assert!(snapshots[0].knn_ms > 0.0);
+    assert_eq!(snapshots[0].fts_ms, 0.0);
+    assert_eq!(snapshots[1].knn_ms, 0.0);
+    assert!(snapshots[1].fts_ms > 0.0);
+    assert!(!snapshots[1].exact_scan);
+    assert_eq!(snapshots[1].exact_scan_reason, None);
 }
 
 #[tokio::test]

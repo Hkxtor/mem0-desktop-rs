@@ -93,7 +93,8 @@ pub fn build_memory(config_json: &Value, data_dir: &Path) -> Result<Memory> {
     let llm: Box<dyn mem0::Llm> = Box::new(crate::stage_timing::TimingLlm::new(llm));
 
     let store = vector_sqlitevec::build(data_dir, &collection, dims)
-        .map_err(|e| Mem0Error::configuration(format!("vector store: {e}")))?;
+        .map_err(|e| Mem0Error::configuration(format!("vector store: {e}")))?
+        .with_search_observer(crate::stage_timing::add_search_timings);
 
     Memory::new(cfg, embedder, llm, Box::new(store), None)
         .map_err(|e| Mem0Error::configuration(format!("Memory::new: {e}")))

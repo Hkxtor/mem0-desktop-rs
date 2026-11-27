@@ -10,15 +10,18 @@ use mem0_core::error::{Mem0Error, Result};
 use mem0_core::traits::VectorStore;
 use mem0_core::types::{JsonMap, SearchHit, VectorRecord};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 use zerocopy::AsBytes;
 
 use crate::filters_sql::compile_filters_v2;
+use crate::search_timing::{SearchObserver, SearchTimings, EXACT_SCAN_KNN_PAGE_SHORT};
 
 pub struct SqliteVecStore {
     conn: Mutex<Connection>,
     table: String,
     dims: usize,
+    observer: Option<SearchObserver>,
 }
 
 /// How listings come back: newest first, id as the tiebreaker.
@@ -29,6 +32,15 @@ pub struct SqliteVecStore {
 const NEWEST_FIRST: &str = "json_extract(payload, '$.created_at') DESC, memory_id";
 
 impl SqliteVecStore {
+    /// Install a synchronous observer for vector and keyword search timing snapshots.
+    pub fn with_search_observer(
+        mut self,
+        observer: impl Fn(&SearchTimings) + Send + Sync + 'static,
+    ) -> Self {
+        self.observer = Some(Arc::new(observer));
+        self
+    }
+
     /// Test-only access to the shared connection (e.g. counting FTS rows).
     #[cfg(test)]
     pub(crate) fn conn_for_test(&self) -> &Mutex<Connection> {
@@ -37,123 +49,163 @@ impl SqliteVecStore {
 }
 
 impl SqliteVecStore {
+    fn lock_conn(&self, timings: &mut SearchTimings) -> Result<MutexGuard<'_, Connection>> {
+        let started = Instant::now();
+        let guard = self.conn.lock().map_err(poisoned);
+        timings.lock_wait_ms += millis(started);
+        guard
+    }
+
+    fn emit_search_timings(&self, timings: &SearchTimings) {
+        if let Some(observer) = &self.observer {
+            observer(timings);
+        }
+    }
+
+    async fn search_inner(
+        &self,
+        query: &str,
+        vector: &[f32],
+        top_k: usize,
+        filters: &JsonMap,
+        timings: &mut SearchTimings,
+    ) -> Result<Vec<SearchHit>> {
+        let (hits, needs_fallback) = self.search_sync(query, vector, top_k, filters, timings)?;
+        if needs_fallback {
+            timings.exact_scan = true;
+            timings.exact_scan_reason = Some(EXACT_SCAN_KNN_PAGE_SHORT);
+            self.exact_scan_search(vector, top_k, filters, timings)
+                .await
+        } else {
+            Ok(hits)
+        }
+    }
+
     fn search_sync(
         &self,
         _query: &str,
         vector: &[f32],
         top_k: usize,
         filters: &JsonMap,
+        timings: &mut SearchTimings,
     ) -> Result<(Vec<SearchHit>, bool)> {
         self.check_dims(vector)?;
-        let conn = self.conn.lock().map_err(poisoned)?;
-        let compiled = compile_filters_v2(filters)?;
+        let conn = self.lock_conn(timings)?;
+        let knn_started = Instant::now();
+        let out = (|| -> Result<(Vec<SearchHit>, bool)> {
+            let compiled = compile_filters_v2(filters)?;
 
-        // Exact two-stage plan:
-        //  1. KNN subquery bounded by k = expand_k (>= top_k), pre-filtered by the
-        //     scope-column ops vec0 supports natively inside KNN.
-        //  2. Outer query applies the remaining (payload-JSON) filters to the KNN page,
-        //     then LIMIT top_k. If the outer filter removed too many rows (page came up
-        //     short), fall back to a full exact scan so we never under-return.
-        let expand_k = (top_k * 10).max(top_k) as i64;
-        let knn_where = if compiled.knn_where.is_empty() {
-            String::new()
-        } else {
-            format!(" AND ({})", compiled.knn_where)
-        };
-        let outer_where = if compiled.outer_where.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", compiled.outer_where)
-        };
+            // Exact two-stage plan:
+            //  1. KNN subquery bounded by k = expand_k (>= top_k), pre-filtered by the
+            //     scope-column ops vec0 supports natively inside KNN.
+            //  2. Outer query applies the remaining (payload-JSON) filters to the KNN page,
+            //     then LIMIT top_k. If the outer filter removed too many rows (page came up
+            //     short), fall back to a full exact scan so we never under-return.
+            let expand_k = (top_k * 10).max(top_k) as i64;
+            let knn_where = if compiled.knn_where.is_empty() {
+                String::new()
+            } else {
+                format!(" AND ({})", compiled.knn_where)
+            };
+            let outer_where = if compiled.outer_where.is_empty() {
+                String::new()
+            } else {
+                format!(" WHERE {}", compiled.outer_where)
+            };
 
-        // Parameter order: ?1 vector blob, then knn bind values, then k, then outer values.
-        let _k_idx = 2 + compiled
-            .bind_values
-            .iter()
-            .filter(|_| compiled.knn_where.contains('?'))
-            .count();
-        // Simpler and robust: use named-style positional binding via a single params vec
-        // in textual order. Build SQL so placeholders appear in this order:
-        //   ?1 = vector, ?2.. = knn filter values, ?N = k, then outer filter values.
-        let knn_vals: Vec<&String> = {
-            // values pushed while compiling knn_where come first in bind_values
-            // (compile_filters_v2 pushes knn-safe values before outer ones only when
-            // try_knn_safe ran first; to be safe we re-split by counting '?' in knn_where)
-            let n = compiled.knn_where.matches('?').count();
-            compiled.bind_values.iter().take(n).collect()
-        };
-        let outer_vals: Vec<&String> = compiled.bind_values.iter().skip(knn_vals.len()).collect();
-        let k_idx = 2 + knn_vals.len();
-        let outer_start = k_idx + 1;
+            // Parameter order: ?1 vector blob, then knn bind values, then k, then outer values.
+            let _k_idx = 2 + compiled
+                .bind_values
+                .iter()
+                .filter(|_| compiled.knn_where.contains('?'))
+                .count();
+            // Simpler and robust: use named-style positional binding via a single params vec
+            // in textual order. Build SQL so placeholders appear in this order:
+            //   ?1 = vector, ?2.. = knn filter values, ?N = k, then outer filter values.
+            let knn_vals: Vec<&String> = {
+                // values pushed while compiling knn_where come first in bind_values
+                // (compile_filters_v2 pushes knn-safe values before outer ones only when
+                // try_knn_safe ran first; to be safe we re-split by counting '?' in knn_where)
+                let n = compiled.knn_where.matches('?').count();
+                compiled.bind_values.iter().take(n).collect()
+            };
+            let outer_vals: Vec<&String> =
+                compiled.bind_values.iter().skip(knn_vals.len()).collect();
+            let k_idx = 2 + knn_vals.len();
+            let outer_start = k_idx + 1;
 
-        let sql = format!(
-            "WITH knn AS (\
+            let sql = format!(
+                "WITH knn AS (\
            SELECT memory_id, distance FROM {table} \
            WHERE embedding MATCH ?1{knn_where} AND k = ?{k_idx} \
          )\
          SELECT knn.memory_id, knn.distance, {table}.payload \
          FROM knn JOIN {table} ON {table}.memory_id = knn.memory_id\
          {outer_where_with_idx} ORDER BY knn.distance LIMIT ?{limit_idx}",
-            table = self.table,
-            outer_where_with_idx = if outer_where.is_empty() {
-                String::new()
-            } else {
-                // shift outer placeholders to start at outer_start
-                let w = outer_where.clone();
-                // replace each '?' in order with ?{outer_start}, ?{outer_start+1}, ...
-                let mut idx = outer_start;
-                let mut out = String::new();
-                for ch in w.chars() {
-                    if ch == '?' {
-                        out.push_str(&format!("?{idx}"));
-                        idx += 1;
-                    } else {
-                        out.push(ch);
+                table = self.table,
+                outer_where_with_idx = if outer_where.is_empty() {
+                    String::new()
+                } else {
+                    // shift outer placeholders to start at outer_start
+                    let w = outer_where.clone();
+                    // replace each '?' in order with ?{outer_start}, ?{outer_start+1}, ...
+                    let mut idx = outer_start;
+                    let mut out = String::new();
+                    for ch in w.chars() {
+                        if ch == '?' {
+                            out.push_str(&format!("?{idx}"));
+                            idx += 1;
+                        } else {
+                            out.push(ch);
+                        }
                     }
-                }
-                out
-            },
-            limit_idx = outer_start + outer_vals.len(),
-        );
-
-        let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-        params.push(Box::new(vector.as_bytes().to_vec()));
-        for v in &knn_vals {
-            params.push(Box::new((*v).clone()));
-        }
-        params.push(Box::new(expand_k));
-        for v in &outer_vals {
-            params.push(Box::new((*v).clone()));
-        }
-        params.push(Box::new(top_k as i64));
-
-        let mut stmt = conn
-            .prepare(&sql)
-            .map_err(|e| Mem0Error::vector_store(format!("prepare search: {e}")))?;
-        let rows = stmt
-            .query_map(
-                rusqlite::params_from_iter(params.iter().map(|b| b.as_ref())),
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, f64>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
+                    out
                 },
-            )
-            .map_err(|e| Mem0Error::vector_store(format!("search: {e}")))?;
-        let hits: Vec<SearchHit> = {
-            let mut out = Vec::new();
-            for row in rows {
-                let (id, dist, payload) =
-                    row.map_err(|e| Mem0Error::vector_store(format!("search row: {e}")))?;
-                out.push(row_to_hit(id, dist, payload)?);
+                limit_idx = outer_start + outer_vals.len(),
+            );
+
+            let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+            params.push(Box::new(vector.as_bytes().to_vec()));
+            for v in &knn_vals {
+                params.push(Box::new((*v).clone()));
             }
-            drop(stmt);
-            out
-        };
+            params.push(Box::new(expand_k));
+            for v in &outer_vals {
+                params.push(Box::new((*v).clone()));
+            }
+            params.push(Box::new(top_k as i64));
+
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| Mem0Error::vector_store(format!("prepare search: {e}")))?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params_from_iter(params.iter().map(|b| b.as_ref())),
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, f64>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .map_err(|e| Mem0Error::vector_store(format!("search: {e}")))?;
+            let hits: Vec<SearchHit> = {
+                let mut out = Vec::new();
+                for row in rows {
+                    let (id, dist, payload) =
+                        row.map_err(|e| Mem0Error::vector_store(format!("search row: {e}")))?;
+                    out.push(row_to_hit(id, dist, payload)?);
+                }
+                drop(stmt);
+                out
+            };
+            Ok((hits, !compiled.outer_where.is_empty()))
+        })();
+        timings.knn_ms += millis(knn_started);
         drop(conn);
-        let short = !compiled.outer_where.is_empty() && hits.len() < top_k;
+        let (hits, has_outer_filters) = out?;
+        let short = has_outer_filters && hits.len() < top_k;
         Ok((hits, short))
     }
 
@@ -168,6 +220,7 @@ impl SqliteVecStore {
             conn: Mutex::new(conn),
             table,
             dims,
+            observer: None,
         };
         store.ensure_table()?;
         Ok(store)
@@ -255,6 +308,10 @@ fn sanitize_ident(name: &str) -> String {
 
 fn poisoned<T>(_: std::sync::PoisonError<T>) -> Mem0Error {
     Mem0Error::vector_store("connection mutex poisoned".to_string())
+}
+
+fn millis(started: Instant) -> f64 {
+    started.elapsed().as_secs_f64() * 1000.0
 }
 
 /// Width of an existing vec0 table's embedding column, if the table exists.
@@ -353,14 +410,14 @@ impl VectorStore for SqliteVecStore {
         top_k: usize,
         filters: &JsonMap,
     ) -> Result<Vec<SearchHit>> {
+        let mut timings = SearchTimings::default();
         // Do all SQLite work synchronously (the guard is !Send, so it must not live
         // across an await), then only await the fallback if needed.
-        let (hits, needs_fallback) = self.search_sync(query, vector, top_k, filters)?;
-        if needs_fallback {
-            self.exact_scan_search(vector, top_k, filters).await
-        } else {
-            Ok(hits)
-        }
+        let out = self
+            .search_inner(query, vector, top_k, filters, &mut timings)
+            .await;
+        self.emit_search_timings(&timings);
+        out
     }
 
     async fn keyword_search(
@@ -369,16 +426,18 @@ impl VectorStore for SqliteVecStore {
         top_k: usize,
         filters: &JsonMap,
     ) -> Result<Option<Vec<SearchHit>>> {
-        // FTS5 is always available (bundled with rusqlite), so we always answer
-        // Some. The orchestrator fuses these BM25 scores with semantic scores.
-        let conn = self.conn.lock().map_err(poisoned)?;
-        Ok(Some(crate::fts::keyword_search(
-            &conn,
-            &self.table,
-            query,
-            top_k,
-            filters,
-        )?))
+        let mut timings = SearchTimings::default();
+        let out = (|| -> Result<Option<Vec<SearchHit>>> {
+            // FTS5 is always available (bundled with rusqlite), so we always answer
+            // Some. The orchestrator fuses these BM25 scores with semantic scores.
+            let conn = self.lock_conn(&mut timings)?;
+            let fts_started = Instant::now();
+            let hits = crate::fts::keyword_search(&conn, &self.table, query, top_k, filters);
+            timings.fts_ms += millis(fts_started);
+            Ok(Some(hits?))
+        })();
+        self.emit_search_timings(&timings);
+        out
     }
 
     async fn get(&self, id: &str) -> Result<Option<SearchHit>> {
@@ -677,60 +736,371 @@ impl SqliteVecStore {
         vector: &[f32],
         top_k: usize,
         filters: &JsonMap,
+        timings: &mut SearchTimings,
     ) -> Result<Vec<SearchHit>> {
-        let conn = self.conn.lock().map_err(poisoned)?;
-        let compiled = compile_filters_v2(filters)?;
-        let all_where = {
-            let mut w = compiled.knn_where.clone();
-            if !compiled.outer_where.is_empty() {
-                if !w.is_empty() {
-                    w.push_str(" AND ");
+        let conn = self.lock_conn(timings)?;
+        let exact_scan_started = Instant::now();
+        let out = (|| -> Result<Vec<SearchHit>> {
+            let compiled = compile_filters_v2(filters)?;
+            let all_where = {
+                let mut w = compiled.knn_where.clone();
+                if !compiled.outer_where.is_empty() {
+                    if !w.is_empty() {
+                        w.push_str(" AND ");
+                    }
+                    w.push_str(&compiled.outer_where);
                 }
-                w.push_str(&compiled.outer_where);
-            }
-            w
-        };
-        let where_clause = if all_where.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {all_where}")
-        };
-        // Plain scan: compute cosine distance with vec_distance_cosine. Parameter indices:
-        // ?1 = query vector, then the filter placeholders (knn+outer merged), then LIMIT.
-        let n_filter = compiled.bind_values.len();
-        let limit_idx = 2 + n_filter;
-        let sql = format!(
+                w
+            };
+            let where_clause = if all_where.is_empty() {
+                String::new()
+            } else {
+                format!("WHERE {all_where}")
+            };
+            // Plain scan: compute cosine distance with vec_distance_cosine. Parameter indices:
+            // ?1 = query vector, then the filter placeholders (knn+outer merged), then LIMIT.
+            let n_filter = compiled.bind_values.len();
+            let limit_idx = 2 + n_filter;
+            let sql = format!(
         "SELECT memory_id, vec_distance_cosine(embedding, ?1) AS distance, payload FROM {table} {where_clause} ORDER BY distance LIMIT ?{limit_idx}",
         table = self.table,
     );
-        let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-        params.push(Box::new(vector.as_bytes().to_vec()));
-        for v in &compiled.bind_values {
-            params.push(Box::new(v.clone()));
+            let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+            params.push(Box::new(vector.as_bytes().to_vec()));
+            for v in &compiled.bind_values {
+                params.push(Box::new(v.clone()));
+            }
+            params.push(Box::new(top_k as i64));
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| Mem0Error::vector_store(format!("prepare exact scan: {e}")))?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params_from_iter(params.iter().map(|b| b.as_ref())),
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, f64>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .map_err(|e| Mem0Error::vector_store(format!("exact scan: {e}")))?;
+            let mut hits = Vec::new();
+            for row in rows {
+                let (id, dist, payload) =
+                    row.map_err(|e| Mem0Error::vector_store(format!("exact scan row: {e}")))?;
+                hits.push(row_to_hit(id, dist, payload)?);
+            }
+            Ok(hits)
+        })();
+        timings.exact_scan_ms += millis(exact_scan_started);
+        out
+    }
+}
+
+#[cfg(test)]
+mod search_timing_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn observed_store(
+        tag: &str,
+    ) -> (
+        tempfile::TempDir,
+        Arc<SqliteVecStore>,
+        Arc<Mutex<Vec<SearchTimings>>>,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let timings = Arc::new(Mutex::new(Vec::new()));
+        let observed = timings.clone();
+        let store = crate::build(dir.path(), tag, 4)
+            .expect("build store")
+            .with_search_observer(move |timing| {
+                observed.lock().expect("timing snapshots").push(*timing);
+            });
+        (dir, Arc::new(store), timings)
+    }
+
+    fn assert_well_formed(timing: &SearchTimings) {
+        for (name, value) in [
+            ("lock_wait_ms", timing.lock_wait_ms),
+            ("knn_ms", timing.knn_ms),
+            ("fts_ms", timing.fts_ms),
+            ("exact_scan_ms", timing.exact_scan_ms),
+        ] {
+            assert!(
+                value.is_finite() && value >= 0.0,
+                "{name} must be finite and non-negative: {timing:?}"
+            );
         }
-        params.push(Box::new(top_k as i64));
-        let mut stmt = conn
-            .prepare(&sql)
-            .map_err(|e| Mem0Error::vector_store(format!("prepare exact scan: {e}")))?;
-        let rows = stmt
-            .query_map(
-                rusqlite::params_from_iter(params.iter().map(|b| b.as_ref())),
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, f64>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                },
+        assert!(
+            !(timing.knn_ms > 0.0 && timing.fts_ms > 0.0),
+            "one snapshot must not mix vector and FTS execution: {timing:?}"
+        );
+        if timing.exact_scan {
+            assert!(
+                timing.exact_scan_reason.is_some(),
+                "a fallback must carry its reason: {timing:?}"
+            );
+        } else {
+            assert_eq!(timing.exact_scan_ms, 0.0, "{timing:?}");
+            assert_eq!(timing.exact_scan_reason, None, "{timing:?}");
+        }
+        assert!(
+            timing.exact_scan_ms == 0.0 || timing.exact_scan,
+            "fallback time requires fallback state: {timing:?}"
+        );
+    }
+
+    #[test]
+    fn lock_contention_is_reported_as_wait_time() {
+        let (_dir, store, timings) = observed_store("lock_wait");
+        let guard = store.conn_for_test().lock().expect("connection");
+        let (tx, rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        let worker_store = store.clone();
+        let worker = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime");
+            let _ = started_tx.send(());
+            let result = runtime.block_on(async {
+                worker_store
+                    .search("q", &[0.1; 4], 1, &JsonMap::new())
+                    .await
+            });
+            let _ = tx.send(result);
+        });
+
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("search worker must start");
+        // Hold the lock with a hard time bound, yielding so the worker can reach lock() even
+        // on a single-core runner. A bounded receive turns a regression into a test failure.
+        let held = Instant::now();
+        while held.elapsed() < Duration::from_millis(150) {
+            std::thread::yield_now();
+        }
+        drop(guard);
+        let result = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("search must finish after the guard is released");
+        worker.join().expect("search worker");
+        result.expect("search");
+
+        let snapshots = timings.lock().expect("timing snapshots");
+        assert_eq!(snapshots.len(), 1);
+        assert!(
+            snapshots[0].lock_wait_ms >= 100.0,
+            "lock wait must include the held interval: {:?}",
+            snapshots[0]
+        );
+        assert!(snapshots[0].knn_ms > 0.0);
+        assert_well_formed(&snapshots[0]);
+    }
+
+    #[test]
+    fn fts_lock_contention_is_separate_from_fts_execution() {
+        let (_dir, store, timings) = observed_store("fts_lock_wait");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let mut document = JsonMap::new();
+        document.insert("data".into(), serde_json::json!("likes coffee"));
+        document.insert("text_lemmatized".into(), serde_json::json!("like coffee"));
+        runtime
+            .block_on(store.insert(vec![VectorRecord {
+                id: "fts".into(),
+                vector: vec![0.1; 4],
+                payload: document,
+            }]))
+            .expect("insert");
+
+        let guard = store.conn_for_test().lock().expect("connection");
+        let (tx, rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        let worker_store = store.clone();
+        let worker = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime");
+            let _ = started_tx.send(());
+            let result = runtime.block_on(async {
+                worker_store
+                    .keyword_search("coffee", 1, &JsonMap::new())
+                    .await
+            });
+            let _ = tx.send(result);
+        });
+
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("keyword worker must start");
+        let held = Instant::now();
+        while held.elapsed() < Duration::from_millis(150) {
+            std::thread::yield_now();
+        }
+        drop(guard);
+        let result = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("keyword search must finish after the guard is released");
+        worker.join().expect("keyword worker");
+        assert_eq!(
+            result.expect("keyword search").expect("FTS support").len(),
+            1
+        );
+
+        let snapshots = timings.lock().expect("timing snapshots");
+        assert_eq!(snapshots.len(), 1);
+        let timing = snapshots[0];
+        assert!(
+            timing.lock_wait_ms >= 100.0,
+            "FTS lock wait must include the held interval: {timing:?}"
+        );
+        assert!(timing.fts_ms > 0.0);
+        assert_eq!(timing.knn_ms, 0.0);
+        assert_eq!(timing.exact_scan_ms, 0.0);
+        assert_well_formed(&timing);
+    }
+
+    #[test]
+    fn fallback_reports_wait_and_separate_exact_scan() {
+        let (_dir, store, timings) = observed_store("fallback_lock_wait");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let records = (0..100)
+            .map(|i| {
+                let mut payload = JsonMap::new();
+                payload.insert("data".into(), serde_json::json!(format!("fact {i}")));
+                if i < 7 {
+                    payload.insert("tag".into(), serde_json::json!("rare-tag"));
+                }
+                VectorRecord {
+                    id: format!("m{i}"),
+                    vector: vec![(i + 1) as f32 / 100.0; 4],
+                    payload,
+                }
+            })
+            .collect();
+        runtime.block_on(store.insert(records)).expect("insert");
+
+        let filters = serde_json::json!({"tag": "rare-tag"})
+            .as_object()
+            .expect("filters")
+            .clone();
+        let guard = store.conn_for_test().lock().expect("connection");
+        let (tx, rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        let worker_store = store.clone();
+        let worker = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime");
+            let _ = started_tx.send(());
+            let result =
+                runtime.block_on(async { worker_store.search("q", &[0.1; 4], 50, &filters).await });
+            let _ = tx.send(result);
+        });
+
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("fallback worker must start");
+        let held = Instant::now();
+        while held.elapsed() < Duration::from_millis(150) {
+            std::thread::yield_now();
+        }
+        drop(guard);
+        let result = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("fallback search must finish after the guard is released");
+        worker.join().expect("fallback worker");
+        assert_eq!(result.expect("fallback search").len(), 7);
+
+        let snapshots = timings.lock().expect("timing snapshots");
+        assert_eq!(snapshots.len(), 1);
+        let timing = snapshots[0];
+        assert!(
+            timing.lock_wait_ms >= 100.0,
+            "fallback must retain the connection wait: {timing:?}"
+        );
+        assert!(timing.knn_ms > 0.0);
+        assert!(timing.exact_scan_ms > 0.0);
+        assert!(timing.exact_scan);
+        assert_eq!(timing.exact_scan_reason, Some(EXACT_SCAN_KNN_PAGE_SHORT));
+        assert_eq!(timing.fts_ms, 0.0);
+        assert_well_formed(&timing);
+    }
+
+    #[test]
+    fn poisoned_connection_still_emits_once_per_search_method() {
+        let (_dir, store, timings) = observed_store("poisoned");
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = store.conn_for_test().lock().expect("connection");
+            panic!("intentionally poison the test connection");
+        }));
+        assert!(poisoned.is_err());
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let search_error = runtime
+            .block_on(store.search("q", &[0.1; 4], 1, &JsonMap::new()))
+            .expect_err("poisoned vector search must fail");
+        let keyword_error = runtime
+            .block_on(store.keyword_search("q", 1, &JsonMap::new()))
+            .expect_err("poisoned keyword search must fail");
+        assert!(search_error
+            .to_string()
+            .contains("connection mutex poisoned"));
+        assert!(keyword_error
+            .to_string()
+            .contains("connection mutex poisoned"));
+
+        let snapshots = timings.lock().expect("timing snapshots");
+        assert_eq!(snapshots.len(), 2, "failures must not skip observers");
+        assert_eq!(snapshots[0].knn_ms, 0.0);
+        assert_eq!(snapshots[1].fts_ms, 0.0);
+    }
+
+    #[test]
+    fn row_failure_still_emits_measured_knn_time() {
+        let (_dir, store, timings) = observed_store("row_failure");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            store
+                .insert(vec![VectorRecord {
+                    id: "bad".into(),
+                    vector: vec![0.1; 4],
+                    payload: JsonMap::new(),
+                }])
+                .await
+                .expect("insert");
+        });
+        store
+            .conn_for_test()
+            .lock()
+            .expect("connection")
+            .execute(
+                "UPDATE row_failure SET payload = ?1 WHERE memory_id = 'bad'",
+                rusqlite::params!["not json"],
             )
-            .map_err(|e| Mem0Error::vector_store(format!("exact scan: {e}")))?;
-        let mut hits = Vec::new();
-        for row in rows {
-            let (id, dist, payload) =
-                row.map_err(|e| Mem0Error::vector_store(format!("exact scan row: {e}")))?;
-            hits.push(row_to_hit(id, dist, payload)?);
-        }
-        Ok(hits)
+            .expect("corrupt test payload");
+
+        let error = runtime
+            .block_on(store.search("q", &[0.1; 4], 1, &JsonMap::new()))
+            .expect_err("invalid payload must fail");
+        assert!(error.to_string().contains("payload is not valid JSON"));
+        let snapshots = timings.lock().expect("timing snapshots");
+        assert_eq!(snapshots.len(), 1);
+        assert!(
+            snapshots[0].knn_ms > 0.0,
+            "execution before the row error must still be reported"
+        );
     }
 }
 
