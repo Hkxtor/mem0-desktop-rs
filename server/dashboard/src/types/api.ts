@@ -110,6 +110,23 @@ export interface RequestStages {
   exact_scan_ms?: number;
   exact_scan?: boolean | null;
   exact_scan_reason?: string | null;
+  /** SEARCH only; `knn_ms` split into filter/SQL preparation, SQLite stepping and row
+   *  reading. Present only from the KNN diagnostics release onward. */
+  knn_prepare_ms?: number;
+  knn_query_ms?: number;
+  knn_row_read_ms?: number;
+  /** KNN page candidates before the outer payload filter. Null (or absent) when the outer
+   *  filter left no row to carry the count; it is never the collection size. */
+  knn_candidate_rows?: number | null;
+  /** KNN page rows left after the outer filter and the limit. Not the number returned when
+   *  the exact-scan fallback replaced this page. */
+  knn_filtered_candidate_rows?: number | null;
+  /** COUNT and EXPLAIN cost, recorded only when the KNN page crossed the slow threshold.
+   *  Null there means "not recorded", not "no diagnostics needed". */
+  knn_diagnostics_ms?: number | null;
+  collection_rows?: number | null;
+  /** SQLite plan detail text. Never contains SQL, bound values, the query or any payload. */
+  knn_query_plan?: string | null;
 }
 
 /** One ADD that stored nothing and kept its input, so it can be retried. */

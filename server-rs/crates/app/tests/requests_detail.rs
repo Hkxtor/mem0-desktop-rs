@@ -630,7 +630,10 @@ async fn concurrent_search_stages_do_not_overlap() {
     assert_eq!(searches.len(), 2, "both searches were measured: {body}");
     for row in &searches {
         let stages = row["stages"].as_object().expect("search stages");
-        for key in [
+        // The eight top-level stages, spelled out: `stages.values()` would also add the KNN
+        // substages (already inside `knn_ms`) and the candidate counts, and the sum would then
+        // exceed the total it is supposed to fit inside.
+        let stage_keys = [
             "llm_ms",
             "embed_ms",
             "classify_ms",
@@ -639,7 +642,8 @@ async fn concurrent_search_stages_do_not_overlap() {
             "fts_ms",
             "exact_scan_ms",
             "other_ms",
-        ] {
+        ];
+        for key in stage_keys {
             assert!(
                 stages[key].as_f64().is_some_and(|value| value >= 0.0),
                 "{key} must be non-negative: {row}"
@@ -647,7 +651,10 @@ async fn concurrent_search_stages_do_not_overlap() {
         }
         assert_eq!(stages["exact_scan"], true, "fallback was seeded: {row}");
         assert_eq!(stages["exact_scan_reason"], "knn_page_short");
-        let accounted = stages.values().filter_map(Value::as_f64).sum::<f64>();
+        let accounted = stage_keys
+            .iter()
+            .filter_map(|key| stages[*key].as_f64())
+            .sum::<f64>();
         assert!(
             accounted <= row["latency_ms"].as_f64().unwrap() + 1.0,
             "stages {stages:?} overrun the total: {row}"

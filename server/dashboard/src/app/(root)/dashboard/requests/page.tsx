@@ -216,6 +216,192 @@ function ExactScanStatus({ stages }: { stages: RequestStages }) {
   );
 }
 
+/// The substages `knn_ms` was split into. Deliberately outside `StageKey`: they add up to one bar
+/// of the stacked breakdown, so treating them as bars of their own would count vector search twice.
+const KNN_SUBSTAGE_KEYS = [
+  "knn_prepare_ms",
+  "knn_query_ms",
+  "knn_row_read_ms",
+] as const;
+
+const KNN_SUBSTAGE_LABELS: Record<(typeof KNN_SUBSTAGE_KEYS)[number], string> =
+  {
+    knn_prepare_ms: "准备",
+    knn_query_ms: "查询执行",
+    knn_row_read_ms: "行读取与解析",
+  };
+
+const KNN_SUBSTAGE_HINTS: Record<(typeof KNN_SUBSTAGE_KEYS)[number], string> = {
+  knn_prepare_ms: "编译过滤条件、拼 SQL、prepare 语句。",
+  knn_query_ms: "发起查询并逐行推进游标，含持锁后的 SQLite 等待。",
+  knn_row_read_ms: "取列、解析 payload JSON、构造结果。",
+};
+
+/// Diagnostics and counts are nullable by design, so their *presence* is what is checked: an
+/// absent key is a row older than this release, a null value is a newer row that recorded nothing.
+const KNN_DETAIL_KEYS = [
+  "knn_candidate_rows",
+  "knn_filtered_candidate_rows",
+  "knn_diagnostics_ms",
+  "collection_rows",
+  "knn_query_plan",
+] as const;
+
+const hasStage = (stages: RequestStages, key: keyof RequestStages) =>
+  Object.prototype.hasOwnProperty.call(stages, key);
+
+/// `0` is a real answer here, so only a missing or null value may read as "not recorded".
+const formatMs = (value: number | null | undefined) =>
+  typeof value === "number" ? `${Math.round(value)} ms` : "未记录";
+
+const formatCount = (value: number | null | undefined) =>
+  typeof value === "number" ? String(value) : "未记录";
+
+/// The vector search opened up: which part of `knn_ms` dominated, how many candidates the KNN page
+/// held, and — for a page slow enough to be diagnosed — the collection size and SQLite plan.
+///
+/// Everything here is a breakdown of `knn_ms` or work billed to "other"; nothing is added to the
+/// stacked bar above it.
+function KnnSearchDetails({ stages }: { stages: RequestStages }) {
+  const hasSubstages = KNN_SUBSTAGE_KEYS.some(
+    (key) => typeof stages[key] === "number",
+  );
+  if (!hasSubstages && !KNN_DETAIL_KEYS.some((key) => hasStage(stages, key))) {
+    return (
+      <p
+        className="text-xs text-onSurface-default-tertiary"
+        data-testid="knn-detail-note"
+      >
+        KNN 明细：未记录
+      </p>
+    );
+  }
+
+  const diagnostics = stages.knn_diagnostics_ms;
+  const plan = stages.knn_query_plan;
+  return (
+    <div
+      className="space-y-2.5 rounded-lg border border-memBorder-primary bg-surface-default-secondary/50 p-3"
+      data-testid="knn-detail"
+    >
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+        <span className="text-xs font-medium text-onSurface-default-primary">
+          向量检索明细
+        </span>
+        <span className="text-[11px] text-onSurface-default-tertiary">
+          以下三段相加即上方的「向量检索」
+        </span>
+      </div>
+      <div className="flex flex-wrap items-baseline gap-x-5 gap-y-1.5 text-xs">
+        {KNN_SUBSTAGE_KEYS.map((key) => (
+          <span
+            key={key}
+            className="inline-flex items-baseline gap-1.5"
+            title={KNN_SUBSTAGE_HINTS[key]}
+          >
+            <span className="cursor-help text-onSurface-default-secondary">
+              {KNN_SUBSTAGE_LABELS[key]}
+            </span>
+            <span
+              className="font-medium tabular-nums text-onSurface-default-primary"
+              data-testid={`knn-substage-${key}`}
+            >
+              {formatMs(stages[key])}
+            </span>
+          </span>
+        ))}
+      </div>
+      <div className="flex flex-wrap items-baseline gap-x-5 gap-y-1.5 text-xs">
+        <span className="inline-flex items-baseline gap-1.5">
+          <span
+            className="cursor-help text-onSurface-default-secondary"
+            title="KNN 页在范围预过滤之后的候选数，不是记忆总数；外层过滤后没有结果行时无从记录。"
+          >
+            原始候选
+          </span>
+          <span
+            className="font-medium tabular-nums text-onSurface-default-primary"
+            data-testid="knn-candidate-rows"
+          >
+            {formatCount(stages.knn_candidate_rows)}
+          </span>
+        </span>
+        <span className="inline-flex items-baseline gap-1.5">
+          <span
+            className="cursor-help text-onSurface-default-secondary"
+            title="外层过滤与条数上限之后剩下的 KNN 页行数，触发全表回退时不等于最终返回数。"
+          >
+            过滤后候选
+          </span>
+          <span
+            className="font-medium tabular-nums text-onSurface-default-primary"
+            data-testid="knn-filtered-candidate-rows"
+          >
+            {formatCount(stages.knn_filtered_candidate_rows)}
+          </span>
+        </span>
+      </div>
+      <div className="space-y-1.5 border-t border-memBorder-primary pt-2.5">
+        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xs">
+          <span className="text-onSurface-default-secondary">慢查询诊断</span>
+          {typeof diagnostics === "number" ? (
+            <Badge
+              variant="outline"
+              data-testid="knn-diagnostics-status"
+              className="border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-900/40 dark:bg-amber-950/40 dark:text-amber-300"
+            >
+              已记录 · {Math.round(diagnostics)} ms
+            </Badge>
+          ) : (
+            <span
+              className="text-onSurface-default-tertiary"
+              data-testid="knn-diagnostics-status"
+            >
+              未记录
+            </span>
+          )}
+          <span className="text-[11px] text-onSurface-default-tertiary">
+            诊断耗时另列，已从「其他」中扣除
+          </span>
+        </div>
+        <div className="flex flex-wrap items-baseline gap-x-5 gap-y-1.5 text-xs">
+          <span className="inline-flex items-baseline gap-1.5">
+            <span className="text-onSurface-default-secondary">
+              collection 行数
+            </span>
+            <span
+              className="font-medium tabular-nums text-onSurface-default-primary"
+              data-testid="collection-rows"
+            >
+              {formatCount(stages.collection_rows)}
+            </span>
+          </span>
+        </div>
+        <div className="space-y-1">
+          <div className="text-xs text-onSurface-default-secondary">
+            查询计划
+          </div>
+          {typeof plan === "string" && plan.trim().length > 0 ? (
+            <pre
+              className="max-h-40 overflow-y-auto whitespace-pre-wrap break-words rounded border border-memBorder-primary bg-surface-default-primary px-2 py-1.5 font-mono text-[11px] leading-relaxed text-onSurface-default-secondary"
+              data-testid="knn-query-plan"
+            >
+              {plan}
+            </pre>
+          ) : (
+            <p
+              className="text-xs text-onSurface-default-tertiary"
+              data-testid="knn-query-plan"
+            >
+              未记录
+            </p>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /// Where the operation's time went, as one stacked bar plus a line per stage.
 ///
 /// The total is already a column; this answers the question the total cannot — an add that took
@@ -293,6 +479,7 @@ function StageBreakdown({
             已从「其他」中拆出，各段互不重叠。
           </p>
           <ExactScanStatus stages={stages} />
+          <KnnSearchDetails stages={stages} />
         </div>
       )}
     </div>
