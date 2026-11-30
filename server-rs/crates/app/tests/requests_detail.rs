@@ -275,6 +275,14 @@ async fn a_search_row_expands_to_hits_with_their_scores() {
     for key in [
         "lock_wait_ms",
         "knn_ms",
+        "knn_prepare_ms",
+        "knn_query_ms",
+        "knn_row_read_ms",
+        "knn_candidate_rows",
+        "knn_filtered_candidate_rows",
+        "knn_diagnostics_ms",
+        "collection_rows",
+        "knn_query_plan",
         "fts_ms",
         "exact_scan_ms",
         "exact_scan",
@@ -284,6 +292,19 @@ async fn a_search_row_expands_to_hits_with_their_scores() {
     }
     assert!(stages["lock_wait_ms"].as_f64().unwrap() >= 0.0);
     assert!(stages["knn_ms"].as_f64().unwrap() >= 0.0);
+    for key in ["knn_prepare_ms", "knn_query_ms", "knn_row_read_ms"] {
+        assert!(stages[key].as_f64().unwrap() >= 0.0);
+    }
+    let knn_parts = ["knn_prepare_ms", "knn_query_ms", "knn_row_read_ms"]
+        .into_iter()
+        .map(|key| stages[key].as_f64().unwrap())
+        .sum::<f64>();
+    assert!((stages["knn_ms"].as_f64().unwrap() - knn_parts).abs() < 0.2);
+    assert_eq!(stages["knn_candidate_rows"], 1);
+    assert_eq!(stages["knn_filtered_candidate_rows"], 1);
+    assert!(stages["knn_diagnostics_ms"].is_null());
+    assert!(stages["collection_rows"].is_null());
+    assert!(stages["knn_query_plan"].is_null());
     assert!(stages["fts_ms"].as_f64().unwrap() >= 0.0);
     assert_eq!(stages["exact_scan_ms"], 0.0);
     assert_eq!(stages["exact_scan"], false);
@@ -303,6 +324,7 @@ async fn a_search_row_expands_to_hits_with_their_scores() {
     .map(|key| stages[key].as_f64().unwrap())
     .sum::<f64>();
     let total = row["latency_ms"].as_f64().unwrap();
+    let accounted = accounted + stages["knn_diagnostics_ms"].as_f64().unwrap_or(0.0);
     assert!(
         accounted <= total + 1.0,
         "rounded stages {stages:?} overrun the {total}ms total"

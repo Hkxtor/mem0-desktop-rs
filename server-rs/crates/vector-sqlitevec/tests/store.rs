@@ -56,9 +56,24 @@ fn with_timing_observer(store: SqliteVecStore) -> (SqliteVecStore, Arc<Mutex<Vec
     let timings = Arc::new(Mutex::new(Vec::new()));
     let observed = timings.clone();
     let store = store.with_search_observer(move |timing| {
-        observed.lock().expect("timing snapshots").push(*timing);
+        observed
+            .lock()
+            .expect("timing snapshots")
+            .push(timing.clone());
     });
     (store, timings)
+}
+
+fn assert_knn_split(timing: &SearchTimings) {
+    for value in [
+        timing.knn_prepare_ms,
+        timing.knn_query_ms,
+        timing.knn_row_read_ms,
+    ] {
+        assert!(value.is_finite() && value >= 0.0, "{timing:?}");
+    }
+    let parts = timing.knn_prepare_ms + timing.knn_query_ms + timing.knn_row_read_ms;
+    assert!((timing.knn_ms - parts).abs() < 1e-6, "{timing:?}");
 }
 
 fn assert_same_hits(expected: &[SearchHit], actual: &[SearchHit]) {
@@ -194,8 +209,14 @@ async fn filter_search_is_exact_not_approximate() {
     {
         let snapshots = timings.lock().expect("timing snapshots");
         assert_eq!(snapshots.len(), 1, "one vector search emits one snapshot");
-        let timing = snapshots[0];
+        let timing = &snapshots[0];
         assert!(timing.knn_ms > 0.0, "KNN execution must be measured");
+        assert_knn_split(timing);
+        assert_eq!(timing.knn_candidate_rows, Some(7));
+        assert_eq!(timing.knn_filtered_candidate_rows, Some(7));
+        assert_eq!(timing.knn_diagnostics_ms, None);
+        assert_eq!(timing.collection_rows, None);
+        assert_eq!(timing.knn_query_plan, None);
         assert_eq!(timing.fts_ms, 0.0);
         assert_eq!(timing.exact_scan_ms, 0.0);
         assert!(!timing.exact_scan);
@@ -222,16 +243,33 @@ async fn filter_search_is_exact_not_approximate() {
         "non-scope filter must also return all 7 matches via exact fallback (got {})",
         hits2.len()
     );
+    let filters3: JsonMap = json!({"tag": "not-present"}).as_object().unwrap().clone();
+    let hits3 = store
+        .search("anything", &vec(42, dims), 50, &filters3)
+        .await
+        .expect("empty filtered search");
+    assert!(hits3.is_empty());
+
     let snapshots = timings.lock().expect("timing snapshots");
-    assert_eq!(snapshots.len(), 2, "each vector search emits once");
-    let timing = snapshots[1];
+    assert_eq!(snapshots.len(), 3, "each vector search emits once");
+    let timing = &snapshots[1];
     assert!(timing.knn_ms > 0.0, "the discarded KNN page still ran");
+    assert_knn_split(timing);
+    assert_eq!(timing.knn_candidate_rows, Some(500));
+    assert_eq!(timing.knn_filtered_candidate_rows, Some(7));
     assert!(
         timing.exact_scan_ms > 0.0,
         "the exact fallback must be measured separately"
     );
     assert!(timing.exact_scan);
     assert_eq!(timing.exact_scan_reason, Some(EXACT_SCAN_KNN_PAGE_SHORT));
+
+    let empty = &snapshots[2];
+    assert_knn_split(empty);
+    assert_eq!(empty.knn_candidate_rows, None);
+    assert_eq!(empty.knn_filtered_candidate_rows, Some(0));
+    assert!(empty.exact_scan);
+    assert_eq!(empty.exact_scan_reason, Some(EXACT_SCAN_KNN_PAGE_SHORT));
 }
 
 #[tokio::test]

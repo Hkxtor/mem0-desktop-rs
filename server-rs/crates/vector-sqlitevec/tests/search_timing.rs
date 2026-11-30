@@ -56,7 +56,7 @@ fn observed_store(path: &Path) -> (SqliteVecStore, Arc<Mutex<Vec<SearchTimings>>
     let timings = Arc::new(Mutex::new(Vec::new()));
     let observed = timings.clone();
     let store = store.with_search_observer(move |timing| {
-        observed.lock().expect("timing snapshots").push(*timing);
+        observed.lock().expect("timing snapshots").push(timing.clone());
     });
     (store, timings)
 }
@@ -69,6 +69,9 @@ fn assert_well_formed(timing: &SearchTimings, elapsed_ms: f64) {
     for value in [
         timing.lock_wait_ms,
         timing.knn_ms,
+        timing.knn_prepare_ms,
+        timing.knn_query_ms,
+        timing.knn_row_read_ms,
         timing.fts_ms,
         timing.exact_scan_ms,
     ] {
@@ -78,13 +81,31 @@ fn assert_well_formed(timing: &SearchTimings, elapsed_ms: f64) {
         !(timing.knn_ms > 0.0 && timing.fts_ms > 0.0),
         "vector and FTS execution must be separate: {timing:?}"
     );
+    let knn_parts = timing.knn_prepare_ms + timing.knn_query_ms + timing.knn_row_read_ms;
+    assert!(
+        (timing.knn_ms - knn_parts).abs() < 1e-6,
+        "KNN total must be the sum of its parts: {timing:?}"
+    );
     assert_eq!(timing.exact_scan_ms > 0.0, timing.exact_scan);
     if timing.exact_scan {
         assert!(timing.exact_scan_reason.is_some());
     } else {
         assert_eq!(timing.exact_scan_reason, None);
     }
-    let accounted = timing.lock_wait_ms + timing.knn_ms + timing.fts_ms + timing.exact_scan_ms;
+    if let Some(ms) = timing.knn_diagnostics_ms {
+        assert!(ms.is_finite() && ms >= 0.0, "{timing:?}");
+    }
+    if let (Some(raw), Some(filtered)) = (
+        timing.knn_candidate_rows,
+        timing.knn_filtered_candidate_rows,
+    ) {
+        assert!(filtered <= raw, "{timing:?}");
+    }
+    let accounted = timing.lock_wait_ms
+        + timing.knn_ms
+        + timing.fts_ms
+        + timing.exact_scan_ms
+        + timing.knn_diagnostics_ms.unwrap_or(0.0);
     assert!(
         accounted <= elapsed_ms + 1.0,
         "snapshot {timing:?} exceeds the outer operation {elapsed_ms:.3}ms"
@@ -92,10 +113,11 @@ fn assert_well_formed(timing: &SearchTimings, elapsed_ms: f64) {
 }
 
 fn latest(timings: &Arc<Mutex<Vec<SearchTimings>>>) -> SearchTimings {
-    *timings
+    timings
         .lock()
         .expect("timing snapshots")
         .last()
+        .cloned()
         .expect("one timing snapshot")
 }
 
@@ -190,7 +212,7 @@ async fn wal_writer_does_not_block_reader() {
 
     let snapshots = timings.lock().expect("timing snapshots");
     assert_eq!(snapshots.len(), 1);
-    let timing = snapshots[0];
+    let timing = &snapshots[0];
     assert!(timing.knn_ms > 0.0);
     assert!(!timing.exact_scan);
 }

@@ -30,6 +30,7 @@ pub struct SqliteVecStore {
 /// lexicographic descending sort is a chronological one. Sorting on the id alone (what export
 /// used to do) is stable but meaningless to a person looking for what they just added.
 const NEWEST_FIRST: &str = "json_extract(payload, '$.created_at') DESC, memory_id";
+const KNN_DIAGNOSTIC_THRESHOLD_MS: f64 = 1000.0;
 
 impl SqliteVecStore {
     /// Install a synchronous observer for vector and keyword search timing snapshots.
@@ -81,19 +82,90 @@ impl SqliteVecStore {
         }
     }
 
+    fn maybe_collect_knn_diagnostics(
+        &self,
+        conn: &Connection,
+        sql: &str,
+        params: &[Box<dyn rusqlite::types::ToSql>],
+        knn_ms: f64,
+        threshold_ms: f64,
+        timings: &mut SearchTimings,
+    ) {
+        if knn_ms < threshold_ms {
+            return;
+        }
+        let diagnostics_started = Instant::now();
+        timings.collection_rows = conn
+            .query_row(&format!("SELECT COUNT(*) FROM {}", self.table), [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .ok()
+            .and_then(|count| u64::try_from(count).ok());
+        timings.knn_query_plan = (|| {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).ok()?;
+            let mut rows = stmt
+                .query(rusqlite::params_from_iter(
+                    params.iter().map(|b| b.as_ref()),
+                ))
+                .ok()?;
+            let mut details = Vec::new();
+            loop {
+                match rows.next() {
+                    Ok(Some(row)) => {
+                        let detail = row.get::<_, String>(3).ok()?;
+                        details.push(detail);
+                    }
+                    Ok(None) => break,
+                    Err(_) => return None,
+                }
+            }
+            if details.is_empty() {
+                None
+            } else {
+                Some(details.join("\n"))
+            }
+        })();
+        timings.knn_diagnostics_ms = Some(millis(diagnostics_started));
+    }
+
     fn search_sync(
+        &self,
+        query: &str,
+        vector: &[f32],
+        top_k: usize,
+        filters: &JsonMap,
+        timings: &mut SearchTimings,
+    ) -> Result<(Vec<SearchHit>, bool)> {
+        self.search_sync_with_diagnostics_threshold(
+            query,
+            vector,
+            top_k,
+            filters,
+            timings,
+            KNN_DIAGNOSTIC_THRESHOLD_MS,
+        )
+    }
+
+    fn search_sync_with_diagnostics_threshold(
         &self,
         _query: &str,
         vector: &[f32],
         top_k: usize,
         filters: &JsonMap,
         timings: &mut SearchTimings,
+        diagnostics_threshold_ms: f64,
     ) -> Result<(Vec<SearchHit>, bool)> {
         self.check_dims(vector)?;
         let conn = self.lock_conn(timings)?;
-        let knn_started = Instant::now();
         let out = (|| -> Result<(Vec<SearchHit>, bool)> {
-            let compiled = compile_filters_v2(filters)?;
+            let prepare_started = Instant::now();
+            let compiled = match compile_filters_v2(filters) {
+                Ok(compiled) => compiled,
+                Err(error) => {
+                    timings.knn_prepare_ms += millis(prepare_started);
+                    return Err(error);
+                }
+            };
 
             // Exact two-stage plan:
             //  1. KNN subquery bounded by k = expand_k (>= top_k), pre-filtered by the
@@ -136,10 +208,10 @@ impl SqliteVecStore {
 
             let sql = format!(
                 "WITH knn AS (\
-           SELECT memory_id, distance FROM {table} \
+           SELECT memory_id, distance, COUNT(*) OVER () AS candidate_rows FROM {table} \
            WHERE embedding MATCH ?1{knn_where} AND k = ?{k_idx} \
          )\
-         SELECT knn.memory_id, knn.distance, {table}.payload \
+         SELECT knn.memory_id, knn.distance, {table}.payload, knn.candidate_rows \
          FROM knn JOIN {table} ON {table}.memory_id = knn.memory_id\
          {outer_where_with_idx} ORDER BY knn.distance LIMIT ?{limit_idx}",
                 table = self.table,
@@ -175,34 +247,65 @@ impl SqliteVecStore {
             }
             params.push(Box::new(top_k as i64));
 
-            let mut stmt = conn
+            let prepared = conn
                 .prepare(&sql)
-                .map_err(|e| Mem0Error::vector_store(format!("prepare search: {e}")))?;
-            let rows = stmt
-                .query_map(
-                    rusqlite::params_from_iter(params.iter().map(|b| b.as_ref())),
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, f64>(1)?,
-                            row.get::<_, String>(2)?,
-                        ))
-                    },
-                )
-                .map_err(|e| Mem0Error::vector_store(format!("search: {e}")))?;
-            let hits: Vec<SearchHit> = {
-                let mut out = Vec::new();
-                for row in rows {
-                    let (id, dist, payload) =
-                        row.map_err(|e| Mem0Error::vector_store(format!("search row: {e}")))?;
-                    out.push(row_to_hit(id, dist, payload)?);
-                }
-                drop(stmt);
-                out
-            };
+                .map_err(|e| Mem0Error::vector_store(format!("prepare search: {e}")));
+            timings.knn_prepare_ms += millis(prepare_started);
+            let mut stmt = prepared?;
+            let query_started = Instant::now();
+            let queried = stmt.query(rusqlite::params_from_iter(
+                params.iter().map(|b| b.as_ref()),
+            ));
+            timings.knn_query_ms += millis(query_started);
+            let mut rows = queried.map_err(|e| Mem0Error::vector_store(format!("search: {e}")))?;
+            let mut hits = Vec::new();
+            loop {
+                let next_started = Instant::now();
+                let next = rows.next();
+                timings.knn_query_ms += millis(next_started);
+                let row = next.map_err(|e| Mem0Error::vector_store(format!("search row: {e}")))?;
+                let Some(row) = row else {
+                    break;
+                };
+                let read_started = Instant::now();
+                let read = (|| {
+                    let id = row
+                        .get::<_, String>(0)
+                        .map_err(|e| Mem0Error::vector_store(format!("search row: {e}")))?;
+                    let dist = row
+                        .get::<_, f64>(1)
+                        .map_err(|e| Mem0Error::vector_store(format!("search row: {e}")))?;
+                    let payload = row
+                        .get::<_, String>(2)
+                        .map_err(|e| Mem0Error::vector_store(format!("search row: {e}")))?;
+                    let candidate_rows = row
+                        .get::<_, i64>(3)
+                        .map_err(|e| Mem0Error::vector_store(format!("search row: {e}")))?;
+                    let candidate_rows = u64::try_from(candidate_rows)
+                        .map_err(|e| Mem0Error::vector_store(format!("search row: {e}")))?;
+                    if timings.knn_candidate_rows.is_none() {
+                        timings.knn_candidate_rows = Some(candidate_rows);
+                    }
+                    row_to_hit(id, dist, payload)
+                })();
+                timings.knn_row_read_ms += millis(read_started);
+                hits.push(read?);
+            }
+            drop(rows);
+            drop(stmt);
+            timings.knn_filtered_candidate_rows = Some(hits.len() as u64);
+            let knn_ms = timings.knn_prepare_ms + timings.knn_query_ms + timings.knn_row_read_ms;
+            self.maybe_collect_knn_diagnostics(
+                &conn,
+                &sql,
+                &params,
+                knn_ms,
+                diagnostics_threshold_ms,
+                timings,
+            );
             Ok((hits, !compiled.outer_where.is_empty()))
         })();
-        timings.knn_ms += millis(knn_started);
+        timings.knn_ms += timings.knn_prepare_ms + timings.knn_query_ms + timings.knn_row_read_ms;
         drop(conn);
         let (hits, has_outer_filters) = out?;
         let short = has_outer_filters && hits.len() < top_k;
@@ -818,7 +921,10 @@ mod search_timing_tests {
         let store = crate::build(dir.path(), tag, 4)
             .expect("build store")
             .with_search_observer(move |timing| {
-                observed.lock().expect("timing snapshots").push(*timing);
+                observed
+                    .lock()
+                    .expect("timing snapshots")
+                    .push(timing.clone());
             });
         (dir, Arc::new(store), timings)
     }
@@ -827,6 +933,9 @@ mod search_timing_tests {
         for (name, value) in [
             ("lock_wait_ms", timing.lock_wait_ms),
             ("knn_ms", timing.knn_ms),
+            ("knn_prepare_ms", timing.knn_prepare_ms),
+            ("knn_query_ms", timing.knn_query_ms),
+            ("knn_row_read_ms", timing.knn_row_read_ms),
             ("fts_ms", timing.fts_ms),
             ("exact_scan_ms", timing.exact_scan_ms),
         ] {
@@ -838,6 +947,11 @@ mod search_timing_tests {
         assert!(
             !(timing.knn_ms > 0.0 && timing.fts_ms > 0.0),
             "one snapshot must not mix vector and FTS execution: {timing:?}"
+        );
+        let knn_parts = timing.knn_prepare_ms + timing.knn_query_ms + timing.knn_row_read_ms;
+        assert!(
+            (timing.knn_ms - knn_parts).abs() < 1e-6,
+            "KNN total must be the sum of its parts: {timing:?}"
         );
         if timing.exact_scan {
             assert!(
@@ -852,6 +966,99 @@ mod search_timing_tests {
             timing.exact_scan_ms == 0.0 || timing.exact_scan,
             "fallback time requires fallback state: {timing:?}"
         );
+        if let Some(ms) = timing.knn_diagnostics_ms {
+            assert!(ms.is_finite() && ms >= 0.0, "{timing:?}");
+        }
+        if let (Some(raw), Some(filtered)) = (
+            timing.knn_candidate_rows,
+            timing.knn_filtered_candidate_rows,
+        ) {
+            assert!(filtered <= raw, "{timing:?}");
+        }
+    }
+
+    #[test]
+    fn knn_diagnostics_respect_threshold_and_redact_values() {
+        let (_dir, store, _observer) = observed_store("knn_diagnostics");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let mut document = JsonMap::new();
+        document.insert(
+            "user_id".into(),
+            serde_json::json!("sensitive-filter-value"),
+        );
+        document.insert("data".into(), serde_json::json!("sensitive-payload-value"));
+        runtime
+            .block_on(store.insert(vec![VectorRecord {
+                id: "m1".into(),
+                vector: vec![0.1; 4],
+                payload: document,
+            }]))
+            .expect("insert");
+        let filters = serde_json::json!({"user_id": "sensitive-filter-value"})
+            .as_object()
+            .expect("filters")
+            .clone();
+
+        let mut slow = SearchTimings::default();
+        let (hits, fallback) = store
+            .search_sync_with_diagnostics_threshold(
+                "sensitive query text",
+                &[0.1; 4],
+                1,
+                &filters,
+                &mut slow,
+                0.0,
+            )
+            .expect("search with forced diagnostics");
+        assert_eq!(hits.len(), 1);
+        assert!(!fallback);
+        assert_eq!(slow.collection_rows, Some(1));
+        assert_eq!(slow.knn_candidate_rows, Some(1));
+        assert_eq!(slow.knn_filtered_candidate_rows, Some(1));
+        let diagnostics = slow.knn_diagnostics_ms.expect("diagnostics ran");
+        assert!(diagnostics.is_finite() && diagnostics >= 0.0);
+        let plan = slow.knn_query_plan.as_deref().expect("query plan");
+        assert!(!plan.is_empty());
+        for sensitive in [
+            "sensitive-filter-value",
+            "sensitive-payload-value",
+            "sensitive query text",
+            "EXPLAIN QUERY PLAN",
+        ] {
+            assert!(!plan.contains(sensitive), "plan leaked {sensitive}: {plan}");
+        }
+
+        let mut fast = SearchTimings::default();
+        let (fast_hits, _) = store
+            .search_sync_with_diagnostics_threshold(
+                "sensitive query text",
+                &[0.1; 4],
+                1,
+                &filters,
+                &mut fast,
+                f64::INFINITY,
+            )
+            .expect("search without diagnostics");
+        assert_eq!(fast_hits[0].id, hits[0].id);
+        assert_eq!(fast.knn_diagnostics_ms, None);
+        assert_eq!(fast.collection_rows, None);
+        assert_eq!(fast.knn_query_plan, None);
+
+        let mut failed = SearchTimings::default();
+        store.maybe_collect_knn_diagnostics(
+            &store.conn_for_test().lock().expect("connection"),
+            "SELECT * FROM missing_table",
+            &[],
+            1000.0,
+            0.0,
+            &mut failed,
+        );
+        assert_eq!(failed.collection_rows, Some(1));
+        assert_eq!(failed.knn_query_plan, None);
+        assert!(failed.knn_diagnostics_ms.is_some());
+        assert_eq!(hits.len(), 1, "diagnostic failure must not alter hits");
     }
 
     #[test]
@@ -954,15 +1161,20 @@ mod search_timing_tests {
 
         let snapshots = timings.lock().expect("timing snapshots");
         assert_eq!(snapshots.len(), 1);
-        let timing = snapshots[0];
+        let timing = &snapshots[0];
         assert!(
             timing.lock_wait_ms >= 100.0,
             "FTS lock wait must include the held interval: {timing:?}"
         );
         assert!(timing.fts_ms > 0.0);
         assert_eq!(timing.knn_ms, 0.0);
+        assert_eq!(timing.knn_candidate_rows, None);
+        assert_eq!(timing.knn_filtered_candidate_rows, None);
+        assert_eq!(timing.knn_diagnostics_ms, None);
+        assert_eq!(timing.collection_rows, None);
+        assert_eq!(timing.knn_query_plan, None);
         assert_eq!(timing.exact_scan_ms, 0.0);
-        assert_well_formed(&timing);
+        assert_well_formed(timing);
     }
 
     #[test]
@@ -1021,7 +1233,7 @@ mod search_timing_tests {
 
         let snapshots = timings.lock().expect("timing snapshots");
         assert_eq!(snapshots.len(), 1);
-        let timing = snapshots[0];
+        let timing = &snapshots[0];
         assert!(
             timing.lock_wait_ms >= 100.0,
             "fallback must retain the connection wait: {timing:?}"
@@ -1031,7 +1243,7 @@ mod search_timing_tests {
         assert!(timing.exact_scan);
         assert_eq!(timing.exact_scan_reason, Some(EXACT_SCAN_KNN_PAGE_SHORT));
         assert_eq!(timing.fts_ms, 0.0);
-        assert_well_formed(&timing);
+        assert_well_formed(timing);
     }
 
     #[test]
@@ -1101,6 +1313,10 @@ mod search_timing_tests {
             snapshots[0].knn_ms > 0.0,
             "execution before the row error must still be reported"
         );
+        // The row never finished, so nothing downstream of it can claim to have been collected.
+        assert_eq!(snapshots[0].knn_diagnostics_ms, None);
+        assert_eq!(snapshots[0].collection_rows, None);
+        assert_eq!(snapshots[0].knn_query_plan, None);
     }
 }
 
