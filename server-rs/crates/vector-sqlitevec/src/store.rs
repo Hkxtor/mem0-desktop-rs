@@ -1061,6 +1061,248 @@ mod search_timing_tests {
         assert_eq!(hits.len(), 1, "diagnostic failure must not alter hits");
     }
 
+    fn assert_same_page(expected: &[SearchHit], actual: &[SearchHit]) {
+        assert_eq!(expected.len(), actual.len(), "KNN page length changed");
+        for (expected, actual) in expected.iter().zip(actual) {
+            assert_eq!(expected.id, actual.id, "KNN page order changed");
+            assert!(
+                (expected.score - actual.score).abs() < 1e-6,
+                "score changed for {}: {} vs {}",
+                expected.id,
+                expected.score,
+                actual.score
+            );
+            assert_eq!(expected.payload, actual.payload, "payload changed");
+        }
+    }
+
+    #[test]
+    fn diagnostics_switch_does_not_change_search_results() {
+        let (_dir, store, _observer) = observed_store("diagnostics_equivalence");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let records = (0..60)
+            .map(|i| {
+                let mut payload = JsonMap::new();
+                payload.insert("data".into(), serde_json::json!(format!("fact {i}")));
+                if i < 7 {
+                    payload.insert("tag".into(), serde_json::json!("rare-tag"));
+                }
+                VectorRecord {
+                    id: format!("m{i}"),
+                    vector: vec![(i + 1) as f32 / 100.0; 4],
+                    payload,
+                }
+            })
+            .collect();
+        runtime.block_on(store.insert(records)).expect("insert");
+
+        let cases: [(&str, JsonMap); 3] = [
+            ("ordinary", JsonMap::new()),
+            (
+                "empty outer filter",
+                serde_json::json!({"tag": "not-present"})
+                    .as_object()
+                    .expect("filters")
+                    .clone(),
+            ),
+            (
+                "fallback",
+                serde_json::json!({"tag": "rare-tag"})
+                    .as_object()
+                    .expect("filters")
+                    .clone(),
+            ),
+        ];
+
+        for (label, filters) in cases {
+            let mut off = SearchTimings::default();
+            let (off_hits, off_fallback) = store
+                .search_sync_with_diagnostics_threshold(
+                    "q",
+                    &[0.1; 4],
+                    50,
+                    &filters,
+                    &mut off,
+                    f64::INFINITY,
+                )
+                .unwrap_or_else(|error| panic!("{label}: diagnostics off failed: {error}"));
+            let mut on = SearchTimings::default();
+            let (on_hits, on_fallback) = store
+                .search_sync_with_diagnostics_threshold("q", &[0.1; 4], 50, &filters, &mut on, 0.0)
+                .unwrap_or_else(|error| panic!("{label}: diagnostics on failed: {error}"));
+
+            assert_same_page(&off_hits, &on_hits);
+            assert_eq!(
+                off_fallback, on_fallback,
+                "{label}: fallback decision changed"
+            );
+            assert_eq!(
+                off.knn_diagnostics_ms, None,
+                "{label}: off collected nothing"
+            );
+            assert_eq!(off.collection_rows, None, "{label}");
+            assert_eq!(off.knn_query_plan, None, "{label}");
+            let diagnostics = on
+                .knn_diagnostics_ms
+                .unwrap_or_else(|| panic!("{label}: on must record diagnostics"));
+            assert!(diagnostics.is_finite() && diagnostics >= 0.0, "{label}");
+            assert!(
+                on.knn_query_plan.is_some(),
+                "{label}: on must record a plan"
+            );
+            // Diagnostics are billed to their own field, never to the three KNN substages.
+            assert!(
+                (on.knn_ms - (on.knn_prepare_ms + on.knn_query_ms + on.knn_row_read_ms)).abs()
+                    < 1e-6,
+                "{label}"
+            );
+            assert_eq!(
+                off.knn_candidate_rows, on.knn_candidate_rows,
+                "{label}: the count is collected regardless of diagnostics"
+            );
+
+            if label == "empty outer filter" {
+                assert_eq!(on.knn_candidate_rows, None, "no row carried a count");
+                assert_eq!(on.knn_filtered_candidate_rows, Some(0));
+                assert!(on_fallback, "an empty page still asks for the exact scan");
+            }
+        }
+    }
+
+    /// COUNT + EXPLAIN cost only. The two runs differ solely in the diagnostics threshold: the
+    /// KNN statement, its parameters and the row loop are identical. Release-only because a debug
+    /// build's timings say nothing useful about the overhead.
+    #[test]
+    #[ignore = "release-only diagnostics cost measurement"]
+    fn diagnostics_cost_is_measured_separately() {
+        let iterations: usize = std::env::var("KNN_DIAGNOSTICS_ITERATIONS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(20)
+            .clamp(5, 200);
+        let rows: usize = std::env::var("KNN_DIAGNOSTICS_ROWS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(5_000)
+            .clamp(100, 200_000);
+        let dims = 64;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::build(dir.path(), "diagnostics_cost", dims).expect("build store");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        for chunk in (0..rows).collect::<Vec<_>>().chunks(2_000) {
+            let records: Vec<VectorRecord> = chunk
+                .iter()
+                .map(|&id| {
+                    let mut payload = JsonMap::new();
+                    payload.insert("data".into(), serde_json::json!(format!("fact {id}")));
+                    VectorRecord {
+                        id: format!("m{id}"),
+                        vector: (0..dims)
+                            .map(|i| ((id * 31 + i * 17) % 200) as f32 / 200.0)
+                            .collect(),
+                        payload,
+                    }
+                })
+                .collect();
+            runtime.block_on(store.insert(records)).expect("insert");
+        }
+
+        let vector: Vec<f32> = (0..dims).map(|i| (i % 100) as f32 / 100.0).collect();
+        let filters = JsonMap::new();
+        let mut with = Vec::with_capacity(iterations);
+        let mut without = Vec::with_capacity(iterations);
+        let mut collected = Vec::with_capacity(iterations);
+
+        for round in 0..iterations {
+            // Alternate which side runs first so drift cannot be attributed to the diagnostics.
+            let thresholds: [f64; 2] = if round % 2 == 0 {
+                [0.0, f64::INFINITY]
+            } else {
+                [f64::INFINITY, 0.0]
+            };
+            let mut pages: Vec<(f64, Vec<SearchHit>, SearchTimings)> = Vec::new();
+            for threshold in thresholds {
+                let mut timings = SearchTimings::default();
+                let started = Instant::now();
+                let (hits, _) = store
+                    .search_sync_with_diagnostics_threshold(
+                        "q",
+                        &vector,
+                        50,
+                        &filters,
+                        &mut timings,
+                        threshold,
+                    )
+                    .expect("search");
+                let elapsed = Instant::now().duration_since(started).as_secs_f64() * 1000.0;
+                if threshold == 0.0 {
+                    with.push(elapsed);
+                    if let Some(ms) = timings.knn_diagnostics_ms {
+                        collected.push(ms);
+                    }
+                } else {
+                    without.push(elapsed);
+                }
+                pages.push((threshold, hits, timings));
+            }
+
+            assert_eq!(pages.len(), 2);
+            assert_same_page(&pages[0].1, &pages[1].1);
+            let diagnostics: Vec<&SearchTimings> = pages
+                .iter()
+                .filter(|(threshold, _, _)| *threshold == 0.0)
+                .map(|(_, _, timings)| timings)
+                .collect();
+            assert_eq!(diagnostics.len(), 1);
+            let on = diagnostics[0];
+            assert!(on.knn_diagnostics_ms.is_some_and(|ms| ms >= 0.0));
+            assert!(on.knn_query_plan.is_some());
+            assert_eq!(on.collection_rows, Some(rows as u64));
+        }
+
+        println!("diagnostics cost: rows={rows} dims={dims} iterations={iterations}");
+        println!(
+            "{}",
+            serde_json::json!({
+                "case": "diagnostics_off",
+                "p50_ms": percentile_ms(without.clone(), 0.50),
+                "p95_ms": percentile_ms(without.clone(), 0.95),
+                "samples": without.len(),
+            })
+        );
+        println!(
+            "{}",
+            serde_json::json!({
+                "case": "diagnostics_on",
+                "p50_ms": percentile_ms(with.clone(), 0.50),
+                "p95_ms": percentile_ms(with.clone(), 0.95),
+                "samples": with.len(),
+            })
+        );
+        println!(
+            "{}",
+            serde_json::json!({
+                "case": "diagnostics_field",
+                "p50_ms": percentile_ms(collected.clone(), 0.50),
+                "p95_ms": percentile_ms(collected.clone(), 0.95),
+                "samples": collected.len(),
+            })
+        );
+    }
+
+    fn percentile_ms(mut samples: Vec<f64>, fraction: f64) -> f64 {
+        samples.sort_by(|a, b| a.partial_cmp(b).expect("no NaN samples"));
+        let index = ((samples.len() as f64 * fraction).ceil() as usize)
+            .saturating_sub(1)
+            .min(samples.len() - 1);
+        samples[index]
+    }
+
     #[test]
     fn lock_contention_is_reported_as_wait_time() {
         let (_dir, store, timings) = observed_store("lock_wait");

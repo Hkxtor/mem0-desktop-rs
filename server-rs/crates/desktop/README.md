@@ -404,6 +404,42 @@ FTS 或全表回退段，这是按计时边界划分的结构性说明，不会�
 
 读、删这类没有记录分阶段耗时的操作只显示总数；`stages` 为空时，页面会明确提示没有记录。
 
+## 慢 SEARCH 复现与开销测量
+
+下面三条命令都在 `server-rs/` 下执行。前两条是 `#[ignore]` 的 release-only 测量，不进普通测试
+运行；它们只断言结构不变量，不断言某台机器必须多快。
+
+```bash
+# 产品维度（1536 维）的真实 KNN 快照。是否自然超过 1000 ms 阈值由输出如实报告。
+cargo test -p vector-sqlitevec --release --test search_timing \
+  -- --ignored --nocapture
+
+# observer 回调成本：同一库上无 observer / 空 observer / 收集快照 observer 三组对照。
+cargo test -p vector-sqlitevec --release --test search_timing \
+  observer_callback_cost -- --ignored --nocapture
+
+# COUNT + EXPLAIN 诊断增量：同一数据、同一条 KNN 语句，只切换强制阈值。
+cargo test -p vector-sqlitevec --release --lib diagnostics_cost \
+  -- --ignored --nocapture
+```
+
+`KNN_TEST_ROWS`、`KNN_TEST_DIMS`、`KNN_OBSERVER_ROWS`、`KNN_DIAGNOSTICS_ROWS` 等环境变量可以
+调大复现规模（都有上限）。脚本化的 M1 前后 A/B 用仓库根目录的
+`.pi/knn_overhead_comparison.py`，产物落在 `.pi/benchmarks/`（被 gitignore，不随提交）。
+
+三组数字的口径互不相同，不能互换引用：
+
+- **M1 快速路径合计成本**：基线提交与当前版本 A/B。它同时包含三段计时调用、手动行循环、
+  `COUNT(*) OVER ()` 候选计数列和诊断门控检查。**不是**候选计数列单独的成本——单独归因需要
+  一个移除该列的第三个版本，那属于生产改动，没有做。
+- **诊断增量**：只有 COUNT + EXPLAIN，二者共用 `knn_diagnostics_ms`，未再拆分。
+- **observer 成本**：只有回调与快照投递。没有 observer 时内部计时照常进行，所以这个数字
+  远小于上面的合计成本。
+
+测量本身也是证据的一部分：本机（WSL2、16 逻辑核）观测到的 `insert` / `keyword` 控制指标漂移
+可达 ±15%，与搜索差值同量级，因此 A/B 报告会显式标注“受环境影响”而不给结论。任何
+“零开销”或“更快”的说法都需要更安静的环境和更多轮次，本仓库**不做此承诺**。
+
 分段耗时只统计**这一次操作自己**的时间：两个请求同时在跑也不会互相加总。
 失败添加的重试队列走的是另一条路径，不在这套计时范围内，所以那些行没有分段耗时。
 

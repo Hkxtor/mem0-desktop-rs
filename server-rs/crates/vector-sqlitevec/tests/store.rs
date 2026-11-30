@@ -334,7 +334,99 @@ async fn observer_does_not_change_search_results_or_errors() {
         (None, None) => {}
         (expected, actual) => panic!("FTS support changed: {expected:?} vs {actual:?}"),
     }
-    assert_eq!(timings.lock().expect("timing snapshots").len(), 3);
+
+    // A scope column lives in the vec0 metadata, so it filters inside the KNN query and needs no
+    // fallback — the shape the equivalence test above does not cover.
+    let scope = json!({"user_id": "common"}).as_object().unwrap().clone();
+    let plain_hits = plain
+        .search("q", &query, 10, &scope)
+        .await
+        .expect("plain scope search");
+    let observed_hits = observed
+        .search("q", &query, 10, &scope)
+        .await
+        .expect("observed scope search");
+    assert_same_hits(&plain_hits, &observed_hits);
+    assert_eq!(plain_hits.len(), 10);
+
+    // A payload filter that matches nothing: the KNN page has no row left to carry the raw
+    // candidate count, and the empty page still triggers the exact-scan fallback.
+    let empty = json!({"tag": "not-present"}).as_object().unwrap().clone();
+    let plain_hits = plain
+        .search("q", &query, 50, &empty)
+        .await
+        .expect("plain empty-filter search");
+    let observed_hits = observed
+        .search("q", &query, 50, &empty)
+        .await
+        .expect("observed empty-filter search");
+    assert_same_hits(&plain_hits, &observed_hits);
+    assert!(plain_hits.is_empty());
+
+    // Preparation fails before any SQL runs; both sides must surface the same validation error.
+    let unsupported = json!({"age": {"unsupported_operator": 1}})
+        .as_object()
+        .unwrap()
+        .clone();
+    let plain_error = plain
+        .search("q", &query, 10, &unsupported)
+        .await
+        .expect_err("plain unsupported operator must fail");
+    let observed_error = observed
+        .search("q", &query, 10, &unsupported)
+        .await
+        .expect_err("observed unsupported operator must fail");
+    assert_eq!(plain_error.to_string(), observed_error.to_string());
+    assert!(
+        plain_error
+            .to_string()
+            .contains("Unsupported metadata filter operator"),
+        "unexpected validation error: {}",
+        plain_error
+    );
+
+    // A wrong width is rejected before the connection is taken, but search() still notifies the
+    // observer exactly once with an all-zero snapshot.
+    let narrow = vec(42, 4);
+    let plain_error = plain
+        .search("q", &narrow, 10, &JsonMap::new())
+        .await
+        .expect_err("plain narrow query must fail");
+    let observed_error = observed
+        .search("q", &narrow, 10, &JsonMap::new())
+        .await
+        .expect_err("observed narrow query must fail");
+    assert_eq!(plain_error.to_string(), observed_error.to_string());
+    assert!(plain_error.to_string().contains("dimension mismatch"));
+
+    {
+        let snapshots = timings.lock().expect("timing snapshots");
+        assert_eq!(
+            snapshots.len(),
+            7,
+            "ordinary, fallback, FTS, scope, empty filter, prepare failure and dimension \
+             mismatch must each notify once: {snapshots:?}"
+        );
+        assert!(snapshots[0].knn_ms > 0.0);
+        assert!(!snapshots[0].exact_scan);
+        assert!(snapshots[1].exact_scan);
+        assert_eq!(snapshots[2].knn_ms, 0.0);
+        assert!(snapshots[2].fts_ms > 0.0);
+        assert!(snapshots[3].knn_ms > 0.0);
+        assert!(!snapshots[3].exact_scan);
+        assert_eq!(snapshots[4].knn_candidate_rows, None);
+        assert_eq!(snapshots[4].knn_filtered_candidate_rows, Some(0));
+        assert!(snapshots[5].knn_prepare_ms > 0.0);
+        assert_eq!(snapshots[5].knn_ms, snapshots[5].knn_prepare_ms);
+        assert_eq!(snapshots[6].knn_ms, 0.0);
+        assert_eq!(snapshots[6].lock_wait_ms, 0.0);
+        assert_eq!(snapshots[6].knn_diagnostics_ms, None);
+        assert_eq!(snapshots[6].collection_rows, None);
+        assert_eq!(snapshots[6].knn_query_plan, None);
+        for timing in snapshots.iter() {
+            assert_knn_split(timing);
+        }
+    }
 
     let connection = open_db(&path).expect("open corruption connection");
     connection
@@ -353,6 +445,11 @@ async fn observer_does_not_change_search_results_or_errors() {
         .await
         .expect_err("observed invalid payload must fail");
     assert_eq!(plain_error.to_string(), observed_error.to_string());
+
+    let snapshots = timings.lock().expect("timing snapshots");
+    assert_eq!(snapshots.len(), 8, "the row failure must notify once too");
+    assert!(snapshots[7].knn_ms > 0.0);
+    assert_eq!(snapshots[7].knn_diagnostics_ms, None);
 }
 
 #[tokio::test]
