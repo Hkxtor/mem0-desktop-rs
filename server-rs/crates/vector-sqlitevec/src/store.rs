@@ -206,14 +206,21 @@ impl SqliteVecStore {
             let k_idx = 2 + knn_vals.len();
             let outer_start = k_idx + 1;
 
+            // `payload` is a metadata column of the same vec0 row, so the page already carries
+            // it: joining the table back to itself would run one `memory_id` lookup per
+            // candidate, and on vec0 that lookup costs ~2.6 ms at 4096 dims (it does not
+            // resolve as a point read). Measured: 600 candidates took 1611 ms with the join and
+            // 54 ms without it, with identical ids, order, distances and payloads.
+            //
+            // MATERIALIZED is required: without it SQLite pushes the outer LIMIT into the vec0
+            // scan, which vec0 rejects ("Only LIMIT or 'k =?' can be provided, not both").
             let sql = format!(
-                "WITH knn AS (\
-           SELECT memory_id, distance, COUNT(*) OVER () AS candidate_rows FROM {table} \
+                "WITH knn AS MATERIALIZED (\
+           SELECT memory_id, distance, payload, COUNT(*) OVER () AS candidate_rows FROM {table} \
            WHERE embedding MATCH ?1{knn_where} AND k = ?{k_idx} \
          )\
-         SELECT knn.memory_id, knn.distance, {table}.payload, knn.candidate_rows \
-         FROM knn JOIN {table} ON {table}.memory_id = knn.memory_id\
-         {outer_where_with_idx} ORDER BY knn.distance LIMIT ?{limit_idx}",
+         SELECT memory_id, distance, payload, candidate_rows FROM knn\
+         {outer_where_with_idx} ORDER BY distance LIMIT ?{limit_idx}",
                 table = self.table,
                 outer_where_with_idx = if outer_where.is_empty() {
                     String::new()

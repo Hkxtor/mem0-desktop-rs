@@ -662,3 +662,103 @@ async fn perf_gate() {
         "filtered 10k search took {filtered:?}, gate 1000ms"
     );
 }
+
+/// The KNN page carries `payload` (a vec0 metadata column), so the query must not join the
+/// table back to itself: that join ran one `memory_id` lookup per candidate, and on vec0 such
+/// a lookup costs milliseconds rather than microseconds. This pins the join-free query to the
+/// legacy self-join semantics, so a later "optimisation" cannot quietly change the page.
+#[tokio::test]
+async fn knn_page_matches_the_legacy_self_join() {
+    const DIMS: usize = 16;
+    const ROWS: u64 = 300;
+    const TOP_K: usize = 5;
+    let expand_k = (TOP_K * 10) as i64;
+
+    let (_dir, path) = tmp_db("legacy_join");
+    let store =
+        SqliteVecStore::new(open_db(&path).expect("open db"), "memories", DIMS).expect("new store");
+
+    let mut records = Vec::new();
+    for i in 0..ROWS {
+        let mut p = payload("u1", &format!("fact {i}"));
+        let tag = if i % 2 == 0 { "a" } else { "b" };
+        p.insert("tag".into(), Value::String(tag.into()));
+        records.push(record(&format!("m{i}"), i + 1, DIMS, p));
+    }
+    store.insert(records).await.expect("insert 300");
+
+    let query_vector = vec(999, DIMS);
+    let query_blob: Vec<u8> = query_vector.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+    // Reference implementation: the pre-optimisation query, on its own connection.
+    let reference = |outer_filter: Option<&str>, limit: usize| {
+        let conn = open_db(&path).expect("reference connection");
+        let filter = outer_filter
+            .map(|f| format!(" WHERE {f}"))
+            .unwrap_or_default();
+        let sql = format!(
+            "WITH knn AS (SELECT memory_id, distance FROM memories \
+               WHERE embedding MATCH ?1 AND k = ?2) \
+             SELECT knn.memory_id, knn.distance FROM knn \
+               JOIN memories ON memories.memory_id = knn.memory_id\
+             {filter} ORDER BY knn.distance LIMIT ?3"
+        );
+        let mut stmt = conn.prepare(&sql).expect("prepare reference");
+        let mut rows = stmt
+            .query(rusqlite::params![query_blob, expand_k, limit as i64])
+            .expect("reference query");
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().expect("reference row") {
+            out.push((
+                row.get::<_, String>(0).expect("id"),
+                row.get::<_, f64>(1).expect("distance"),
+            ));
+        }
+        out
+    };
+
+    let assert_matches = |expected: &[(String, f64)], hits: &[SearchHit], label: &str| {
+        assert_eq!(hits.len(), expected.len(), "{label}: row count");
+        for (got, (id, distance)) in hits.iter().zip(expected) {
+            assert_eq!(&got.id, id, "{label}: id order");
+            // `score` is 1 - cosine distance.
+            let expected_score = (1.0 - distance) as f32;
+            assert!(
+                (got.score - expected_score).abs() < 1e-6,
+                "{label}: score for {id}: {} vs {expected_score}",
+                got.score
+            );
+        }
+    };
+
+    // (a) scope filter: vec0 applies it inside the KNN page.
+    let scope: JsonMap = json!({"user_id": "u1"}).as_object().unwrap().clone();
+    let (store, timings) = with_timing_observer(store);
+    let hits = store
+        .search("q", &query_vector, TOP_K, &scope)
+        .await
+        .expect("scope search");
+    assert_matches(&reference(None, TOP_K), &hits, "scope filter");
+    assert_eq!(
+        timings.lock().expect("snapshots")[0].knn_candidate_rows,
+        Some(expand_k as u64),
+        "the page size must still be reported"
+    );
+
+    // (b) payload filter: applied to the page after KNN.
+    let tag: JsonMap = json!({"tag": "a"}).as_object().unwrap().clone();
+    let hits = store
+        .search("q", &query_vector, TOP_K, &tag)
+        .await
+        .expect("payload search");
+    let mut page = reference(None, expand_k as usize);
+    // Even seeds carry tag 'a'; filtering the page in order is what the query must do.
+    page.retain(|(id, _)| {
+        id.trim_start_matches('m')
+            .parse::<u64>()
+            .map(|i| i % 2 == 0)
+            .unwrap_or(false)
+    });
+    page.truncate(TOP_K);
+    assert_matches(&page, &hits, "payload filter");
+}
