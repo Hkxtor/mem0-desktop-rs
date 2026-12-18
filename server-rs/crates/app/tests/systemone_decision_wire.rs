@@ -177,6 +177,105 @@ fn gemini_config(base_url: &str) -> Value {
     })
 }
 
+/// NVIDIA's systemone API: same answers shape, but `/v1/systemone`, a `state` field and
+/// `Authorization: Bearer`. The mock only answers that path, so a wrong path is a 404.
+fn nvidia_config(base_url: &str) -> Value {
+    json!({
+        "version": "v1.1",
+        "llm": {"provider": "mock", "config": {}},
+        "embedder": {"provider": "mock", "config": {"embedding_dims": 10}},
+        "vector_store": {"provider": "sqlite-vec", "config": {"collection_name": "mem0", "embedding_model_dims": 10}},
+        "systemone": {
+            "provider": "systemone",
+            "config": {"vendor": "nvidia", "api_key": "nvapi-test-key", "base_url": base_url},
+        },
+    })
+}
+
+/// Like [`start`], but for NVIDIA's path: the mock is mounted at `/v1/systemone` only.
+async fn start_nvidia(answers: Value) -> (Mock, String) {
+    let mock = Mock {
+        answers: Arc::new(Mutex::new(answers)),
+        status: Arc::new(Mutex::new(200)),
+        error_body: Arc::new(Mutex::new(None)),
+        ..Default::default()
+    };
+    let app = Router::new()
+        .route("/v1/systemone", post(handler))
+        .with_state(mock.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (mock, format!("http://{addr}"))
+}
+
+/// NVIDIA's path, Bearer auth, `state` field and default model, end to end.
+#[tokio::test]
+async fn nvidia_vendor_sends_state_and_bearer_and_tags_the_category() {
+    let (mock, base) = start_nvidia(json!({
+        "technology": {"type": "noul", "noul": 0.83},
+        "food": {"type": "noul", "noul": 0.76},
+        "travel": {"type": "noul", "noul": 0.04},
+    }))
+    .await;
+
+    let a = app();
+    let (status, body) = call(&a.router, "POST", "/configure", Some(nvidia_config(&base))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, added) = call(
+        &a.router,
+        "POST",
+        "/memories",
+        Some(json!({
+            "messages": [{"role": "user", "content": "I cooked ramen while debugging Rust"}],
+            "user_id": "u", "infer": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{added}");
+    let id = added["results"][0]["id"].as_str().unwrap().to_string();
+    let tagged = wait_for_tags(&a.router, &id).await;
+    assert_eq!(tagged["categories"], json!(["food", "technology"]), "{tagged}");
+    wait_for_decisions(&mock, 1).await;
+
+    let seen = mock.seen.lock().unwrap().clone();
+    let sent = &seen[0];
+    assert_eq!(sent["state"], json!("I cooked ramen while debugging Rust"), "{sent}");
+    assert!(sent.get("input").is_none(), "NVIDIA's field is state: {sent}");
+    assert_eq!(sent["model"], json!("nvidia/nemotron-3.5-decision-8b"), "{sent}");
+    assert_eq!(
+        sent["questions"].as_object().map(|q| q.len()),
+        Some(mem0_desktop_rs::categories::PRESET_CATEGORIES.len())
+    );
+    assert_eq!(sent["questions"]["food"]["type"], json!("noul"));
+    assert_eq!(
+        sent.as_object().map(|b| b.len()),
+        Some(3),
+        "only model/state/questions: {sent}"
+    );
+
+    // The key travels as a Bearer token, not in Google's header.
+    assert_eq!(
+        mock.authorization.lock().unwrap()[0],
+        Some("Bearer nvapi-test-key".to_string())
+    );
+    assert_eq!(
+        mock.goog_key.lock().unwrap()[0],
+        None,
+        "NVIDIA rejects x-goog-api-key: the key must be a bearer token"
+    );
+
+    // `/systemone/test` reports NVIDIA's default model.
+    let (status, tested) = call(&a.router, "POST", "/systemone/test", Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{tested}");
+    assert_eq!(tested["ok"], json!(true), "{tested}");
+    assert_eq!(tested["model"], json!("nvidia/nemotron-3.5-decision-8b"), "{tested}");
+    assert_eq!(tested["raw"]["food"]["noul"], json!(0.76), "{tested}");
+}
+
 /// A high `noul` means the category applies. Inverting this comparison still stores,
 /// still exports, and still looks like an answer — so it is asserted directly.
 #[tokio::test]
@@ -360,12 +459,12 @@ async fn a_rejected_key_still_stores_the_memory_untagged() {
     );
 }
 
-/// A config on disk that still names the removed vendor, saved again from the dashboard
-/// exactly as the form would send it (the pre-filled endpoint echoed back). The stored
-/// endpoint has to go with the vendor: keeping it would post memory text — and the stored
-/// key — to a service this build no longer calls.
+/// A config on disk that names an unknown vendor, saved again from the dashboard exactly
+/// as the form would send it (the pre-filled endpoint echoed back). The config is rejected
+/// with an explanation rather than silently reinterpreted as Gemini: its endpoint and key
+/// belong to a service this build does not speak.
 #[tokio::test]
-async fn a_stored_config_for_the_removed_vendor_is_migrated_on_save() {
+async fn a_stored_config_with_an_unknown_vendor_is_rejected() {
     let _gate = gate();
     let (mock, base) = start(json!({"food": {"type": "noul", "noul": 0.9}}), 200, None).await;
 
@@ -402,37 +501,12 @@ async fn a_stored_config_for_the_removed_vendor_is_migrated_on_save() {
     save["systemone"]["config"]["api_key"] = json!("AIza-new-key");
     (save["systemone"]["config"]["base_url"], _) = (json!(base), ());
     let (status, body) = call(&router, "POST", "/configure", Some(save)).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-
-    let stored: Value =
-        serde_json::from_slice(&std::fs::read(dir.path().join("config.json")).unwrap()).unwrap();
-    let conf = &stored["systemone"]["config"];
-    assert!(conf.get("vendor").is_none(), "{conf}");
-    assert!(conf.get("think_mode").is_none(), "{conf}");
-    assert_eq!(
-        conf["base_url"],
-        json!(base),
-        "a new endpoint is kept: {conf}"
-    );
-
-    // And it works: the same provider, now pointed at the supported API, tags a memory.
-    let (status, added) = call(
-        &router,
-        "POST",
-        "/memories",
-        Some(json!({
-            "messages": [{"role": "user", "content": "I love ramen"}],
-            "user_id": "u", "infer": false
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{added}");
-    assert_eq!(added["results"][0]["categories"], json!([]), "{added}");
-    let id = added["results"][0]["id"].as_str().unwrap().to_string();
-    let tagged = wait_for_tags(&router, &id).await;
-    assert_eq!(tagged["categories"], json!(["food"]), "{tagged}");
-    wait_for_decisions(&mock, 1).await;
-    assert_eq!(mock.seen.lock().unwrap().len(), 1);
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let detail = body["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("startlux"), "{body}");
+    assert!(detail.contains("nvidia"), "{body}");
+    // The rejected update must not have rewritten the stored config or called the mock.
+    assert_eq!(mock.seen.lock().unwrap().len(), 0);
 }
 
 /// The stored endpoint echoed back with no replacement: the migration drops it and the

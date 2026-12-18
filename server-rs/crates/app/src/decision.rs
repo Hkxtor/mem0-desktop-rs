@@ -1,15 +1,25 @@
-//! The SystemOne **decision** backend: Google's `decisions` API as the classifier.
+//! The SystemOne **decision** backend: Google's `decisions` API or NVIDIA's `systemone`
+//! API as the classifier. The protocol is selected by `systemone.config.vendor`:
+//! `"gemini"` (default) or `"nvidia"`.
 //!
 //! Most `systemone` providers are OpenAI-compatible chat models: one prompt, one JSON array
 //! back (see `crate::categories`). A decision API is not chat — it takes one input plus a map
 //! of typed questions and returns one answer per question:
 //!
 //! ```text
+//! # Google (vendor unset or "gemini")
 //! POST {base_url}/v1beta/decisions
 //! x-goog-api-key: <key>
 //! {"model": "gemini-decision-1", "input": "<text>",
 //!  "questions": {"food": {"type": "noul", "instructions": "..."}}}
 //! -> {"answers": {"food": {"type": "noul", "noul": 0.886, "confidence": 0.89}}, "usage": {...}}
+//!
+//! # NVIDIA (vendor "nvidia")
+//! POST {base_url}/v1/systemone
+//! Authorization: Bearer <key>
+//! {"model": "nvidia/nemotron-3.5-decision-8b", "state": "<text>",
+//!  "questions": {"food": {"type": "noul", "instructions": "..."}}}
+//! -> the same `answers` shape, with `noul` as P(the condition holds)
 //! ```
 //!
 //! Multi-label falls out of asking one `noul` question per preset category: one request,
@@ -36,6 +46,40 @@ use crate::categories::PRESET_CATEGORIES;
 pub const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 pub const DEFAULT_MODEL: &str = "gemini-decision-1";
 
+/// NVIDIA's systemone decision API. Same state-plus-typed-questions shape as Google's
+/// `decisions`, but a different path (`/v1/systemone`), a Bearer token instead of
+/// `x-goog-api-key`, and a `state` field instead of `input`.
+pub const NVIDIA_VENDOR: &str = "nvidia";
+pub const NVIDIA_DEFAULT_BASE_URL: &str = "https://integrate.api.nvidia.com";
+pub const NVIDIA_DEFAULT_MODEL: &str = "nvidia/nemotron-3.5-decision-8b";
+
+/// Which decision protocol a `systemone` config speaks. Selected by the `vendor` key;
+/// absent, empty and `"gemini"` all mean Google's endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Vendor {
+    Gemini,
+    Nvidia,
+}
+
+impl Vendor {
+    fn from_config(cfg: &Value) -> Result<Self> {
+        match cfg
+            .get("vendor")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+        {
+            "" | "gemini" => Ok(Self::Gemini),
+            "nvidia" => Ok(Self::Nvidia),
+            other => Err(Mem0Error::configuration(format!(
+                "systemone vendor {other:?} is not supported: the decision backend speaks \
+                 Google's decisions API (vendor \"gemini\" or unset) or NVIDIA's systemone \
+                 API (vendor \"nvidia\")."
+            ))),
+        }
+    }
+}
+
 /// What each preset category means, phrased as a yes/no question for the decision API.
 /// Short on purpose: the model gets fifteen of these in one request.
 const INSTRUCTIONS: &[(&str, &str)] = &[
@@ -60,6 +104,8 @@ const INSTRUCTIONS: &[(&str, &str)] = &[
 pub struct DecisionClient {
     http: reqwest::Client,
     base_url: String,
+    /// Which protocol (path, auth header, body field name) this client speaks.
+    vendor: Vendor,
     /// The keys this section may spend, in rotation order. Empty for an endpoint that needs
     /// no credential (a local proxy), which keeps that case working exactly as before.
     keys: Vec<String>,
@@ -75,36 +121,27 @@ impl DecisionClient {
     /// The model a config will actually use, without building a client. The Configuration
     /// page shows what is in effect, and a blank field is not a broken one.
     pub fn effective_model(cfg: &Value) -> &'static str {
-        let _ = cfg;
-        DEFAULT_MODEL
+        match Vendor::from_config(cfg).unwrap_or(Vendor::Gemini) {
+            Vendor::Gemini => DEFAULT_MODEL,
+            Vendor::Nvidia => NVIDIA_DEFAULT_MODEL,
+        }
     }
 
     /// Build the client. `keys` comes from [`crate::pooled::resolve_keys`], so a section that
     /// names none but shares the LLM's provider arrives here holding the LLM's keys.
     pub fn from_config(cfg: &Value, keys: Vec<String>, inherited: bool) -> Result<Self> {
-        // The backend used to speak a second vendor's protocol, which is gone. A config that
-        // still names it is rejected rather than quietly reinterpreted: its endpoint and key
-        // belong to a service that is no longer reachable from here, and sending memory text
-        // to whatever `base_url` says while labelling it Gemini would be worse than failing.
-        if let Some(vendor) = cfg
-            .get("vendor")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|v| !v.is_empty() && *v != "gemini")
-        {
-            return Err(Mem0Error::configuration(format!(
-                "systemone vendor {vendor:?} is no longer supported: the decision backend \
-                 only speaks Google's decisions API. Remove `vendor` (and the endpoint that \
-                 belonged to it) to use the default."
-            )));
-        }
+        let vendor = Vendor::from_config(cfg)?;
+        let (default_base_url, default_model) = match vendor {
+            Vendor::Gemini => (DEFAULT_BASE_URL, DEFAULT_MODEL),
+            Vendor::Nvidia => (NVIDIA_DEFAULT_BASE_URL, NVIDIA_DEFAULT_MODEL),
+        };
         let base_url = cfg
             .get("base_url")
             .or_else(|| cfg.get("systemone_base_url"))
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(DEFAULT_BASE_URL)
+            .unwrap_or(default_base_url)
             .trim_end_matches('/')
             .to_string();
         let model = cfg
@@ -112,7 +149,7 @@ impl DecisionClient {
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(DEFAULT_MODEL)
+            .unwrap_or(default_model)
             .to_string();
         let noul_threshold = cfg
             .get("noul_threshold")
@@ -140,6 +177,7 @@ impl DecisionClient {
         Ok(Self {
             http,
             base_url,
+            vendor,
             keys,
             ring,
             model,
@@ -159,16 +197,33 @@ impl DecisionClient {
     /// Where the request actually goes. Accepting a base URL that already ends at the RPC
     /// keeps "paste the full endpoint" from producing `/v1beta/decisions/v1beta/decisions`.
     fn endpoint(&self) -> String {
-        if self.base_url.ends_with("/decisions") {
-            self.base_url.clone()
-        } else if self.base_url.ends_with("/v1beta") {
-            format!("{}/decisions", self.base_url)
-        } else {
-            format!("{}/v1beta/decisions", self.base_url)
+        match self.vendor {
+            Vendor::Gemini => {
+                if self.base_url.ends_with("/decisions") {
+                    self.base_url.clone()
+                } else if self.base_url.ends_with("/v1beta") {
+                    format!("{}/decisions", self.base_url)
+                } else {
+                    format!("{}/v1beta/decisions", self.base_url)
+                }
+            }
+            Vendor::Nvidia => {
+                if self.base_url.ends_with("/systemone") {
+                    self.base_url.clone()
+                } else if self.base_url.ends_with("/v1") {
+                    format!("{}/systemone", self.base_url)
+                } else {
+                    format!("{}/v1/systemone", self.base_url)
+                }
+            }
         }
     }
 
     /// The request body: one `noul` question per preset category.
+    ///
+    /// Google's API calls the text `input`; NVIDIA's calls it `state`. Both answer 400 for a
+    /// field they do not know, so the wire name is the difference between a working request
+    /// and an `extra_forbidden` error.
     pub fn request_body(&self, text: &str) -> Value {
         let mut questions = serde_json::Map::new();
         for (name, instructions) in INSTRUCTIONS {
@@ -177,10 +232,14 @@ impl DecisionClient {
                 json!({"type": "noul", "instructions": instructions}),
             );
         }
+        let text_field = match self.vendor {
+            Vendor::Gemini => "input",
+            Vendor::Nvidia => "state",
+        };
         // Exactly these three fields: the API answers 400 for anything it does not know.
         json!({
             "model": self.model,
-            "input": text,
+            text_field: text,
             "questions": Value::Object(questions),
         })
     }
@@ -229,8 +288,12 @@ impl DecisionClient {
         let endpoint = self.endpoint();
         let mut req = self.http.post(&endpoint).json(&body);
         if let Some(key) = idx.and_then(|i| self.keys.get(i)) {
-            // The API keys on a header of its own; a bearer token is rejected.
-            req = req.header("x-goog-api-key", key);
+            match self.vendor {
+                // Google's API keys on a header of its own; a bearer token is rejected.
+                Vendor::Gemini => req = req.header("x-goog-api-key", key),
+                // NVIDIA is a standard Bearer-token API (an x-goog-api-key header is a 401).
+                Vendor::Nvidia => req = req.bearer_auth(key),
+            }
         }
         let resp = req.send().await.map_err(|e| {
             Mem0Error::llm(format!(
@@ -369,19 +432,59 @@ mod tests {
         }
     }
 
-    /// The removed vendor is refused instead of being reinterpreted: its endpoint and key
-    /// belong to a service this backend no longer talks to.
+    /// A vendor that is neither Gemini nor NVIDIA is refused instead of being
+    /// reinterpreted: its endpoint and key belong to a service this backend does not speak.
     #[test]
-    fn the_removed_vendor_is_rejected_with_an_explanation() {
+    fn an_unknown_vendor_is_rejected_with_an_explanation() {
         let err = client_err(json!({"vendor": "startlux"}));
-        assert!(err.contains("no longer supported"), "{err}");
         assert!(err.contains("vendor"), "{err}");
+        assert!(err.contains("nvidia"), "{err}");
         // Absent, empty, and "gemini" are all fine.
         assert_eq!(
             client(json!({"vendor": "gemini"})).model(),
             "gemini-decision-1"
         );
         assert_eq!(client(json!({"vendor": ""})).model(), "gemini-decision-1");
+    }
+
+    /// NVIDIA's defaults: its own base URL, model, path, auth header and body field.
+    #[test]
+    fn nvidia_vendor_defaults_and_wire_shape() {
+        let c = client(json!({"vendor": "nvidia"}));
+        assert_eq!(c.base_url(), NVIDIA_DEFAULT_BASE_URL);
+        assert_eq!(c.endpoint(), "https://integrate.api.nvidia.com/v1/systemone");
+        assert_eq!(c.model(), NVIDIA_DEFAULT_MODEL);
+        assert_eq!(c.vendor, Vendor::Nvidia);
+
+        // A pasted base URL or full endpoint is not appended twice.
+        let full = client(json!({
+            "vendor": "nvidia",
+            "base_url": "https://integrate.api.nvidia.com/v1/systemone"
+        }));
+        assert_eq!(full.endpoint(), "https://integrate.api.nvidia.com/v1/systemone");
+        let v1 = client(json!({
+            "vendor": "nvidia",
+            "base_url": "https://integrate.api.nvidia.com/v1/"
+        }));
+        assert_eq!(v1.endpoint(), "https://integrate.api.nvidia.com/v1/systemone");
+        let proxy = client(json!({"vendor": "nvidia", "base_url": "http://127.0.0.1:9"}));
+        assert_eq!(proxy.endpoint(), "http://127.0.0.1:9/v1/systemone");
+
+        // The body calls the text `state`, not `input`, and still carries only three fields.
+        let body = c.request_body("I love ramen");
+        assert_eq!(body["state"], json!("I love ramen"), "{body}");
+        assert!(body.get("input").is_none(), "{body}");
+        assert_eq!(body["model"], json!(NVIDIA_DEFAULT_MODEL));
+        assert_eq!(
+            body["questions"].as_object().map(|q| q.len()),
+            Some(PRESET_CATEGORIES.len())
+        );
+        assert_eq!(body["questions"]["food"]["type"], json!("noul"));
+        assert_eq!(
+            body.as_object().map(|b| b.len()),
+            Some(3),
+            "only model/state/questions: {body}"
+        );
     }
 
     #[test]

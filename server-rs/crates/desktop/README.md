@@ -189,16 +189,20 @@ provider 选 `openai`（OpenAI 兼容的 `/v1/embeddings`），Base URL 填 `htt
 
 ### 决策 API
 
-provider 选 `systemone` 表示用 Google 的 **decisions** 接口分类：一次请求、15 个问题、15 个概率，不写 prompt、不解析 JSON 数组。
+provider 选 `systemone` 表示用决策接口分类：一次请求、15 个问题、15 个概率，不写 prompt、不解析 JSON 数组。具体协议由 `systemone.config.vendor` 选择：
 
-- 请求地址默认 `https://generativelanguage.googleapis.com/v1beta/decisions`，模型默认 `gemini-decision-1`，都可以留空；填自己的代理地址也行（会自动补上 `/v1beta/decisions`，重复粘贴完整地址不会拼两次）
-- 鉴权用 `x-goog-api-key`
-- 每个分类问一个 `noul` 问题，返回的 `noul` 是**该条件成立的概率**，达到阈值（默认 0.5）就打上这个标签。与 Google 文档一致，实测：一条「杯子到货时是裂的」的消息在「是否到货即损坏？」上得 0.98，一条完好无损的在同一问题上得 0.022
+| `vendor` | 接口 | 鉴权 | 文本字段 | 默认地址与模型 |
+|---|---|---|---|---|
+| 不填 / `"gemini"` | Google **decisions** | `x-goog-api-key` | `input` | `https://generativelanguage.googleapis.com/v1beta/decisions` / `gemini-decision-1` |
+| `"nvidia"` | NVIDIA **systemone** | `Authorization: Bearer` | `state` | `https://integrate.api.nvidia.com/v1/systemone` / `nvidia/nemotron-3.5-decision-8b` |
+
+- 地址、模型都可以留空；填自己的代理地址也行（会自动补上对应路径，重复粘贴完整地址不会拼两次）
+- 两个接口都返回同样的 `answers` 结构：每个分类问一个 `noul` 问题，`noul` 是**该条件成立的概率**，达到阈值（默认 0.5）就打上这个标签。实测 NVIDIA 的 `nemotron-3.5-decision-8b` 方向一致：只读操作 0.998，覆盖已批准报告 0.003，删无备份临时文件 0.453
 - 阈值调低打得更多、调高打得更少。实测「我在学 Rust，周末喜欢爬山和吃拉面」在 0.5 下会打 5 个标签，想收紧就调到 0.7 左右
 
 `misc` 是兜底分类（「其他分类都不适用」），因此只在它是唯一命中项时保留——否则每条记忆都会多出一个 `misc` 标签。
 
-> 历史上这里还支持过另一家决策 API。它已经移除：旧配置里的 `vendor` 键会在下一次保存配置时被清掉，连同属于那家服务的 `base_url`（否则记忆正文会被发往一个我们已不再支持的地址）。重新填一把 Google 的密钥即可恢复分类。
+> 历史上这里还支持过另一家决策 API（`startlux`）。它已经移除：旧配置里的 `vendor` 键会在下一次保存配置时被清掉，连同属于那家服务的 `base_url`（否则记忆正文会被发往一个我们已不再支持的地址）。重新填一把 Google 的密钥即可恢复分类。`vendor` 现在只接受 `"gemini"` 和 `"nvidia"`，其它值在保存时直接报错而不是被当成 Gemini 解释。
 
 ### 直接调 REST
 

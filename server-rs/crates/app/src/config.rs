@@ -56,12 +56,14 @@ pub fn drop_stale_base_urls(config: &mut Value) {
                 block_config.remove(key);
             }
         }
-        // `think_mode` and `vendor` are leftovers from the decision vendor that was removed.
-        // The current backend answers 400 for unknown fields, so a migrated config must not
-        // carry them, and `vendor` itself is no longer a knob.
+        // `think_mode` is a leftover from the decision vendor that was removed; the current
+        // backend answers 400 for unknown fields, so a migrated config must not carry it.
+        // `vendor` is a live knob again: "gemini" (default) or "nvidia" select the decision
+        // protocol. A value that is neither is left for `DecisionClient::from_config` to
+        // reject with its explanation — silently dropping it would reinterpret a config
+        // that names an endpoint we do not speak.
         if *section == "systemone" && provider == crate::categories::DECISION_PROVIDER {
             block_config.remove("think_mode");
-            block_config.remove("vendor");
         }
     }
 }
@@ -514,10 +516,11 @@ mod decision_key_tests {
         assert!(conf.get("noul_threshold").is_none(), "{conf}");
     }
 
-    /// The decision provider keeps its own `base_url`; what it must not keep is the removed
-    /// vendor's knobs, because the API answers 400 for fields it does not know.
+    /// The decision provider keeps its own `base_url` and the `vendor` selector (it picks
+    /// Gemini vs NVIDIA); what it must not keep is the removed vendor's `think_mode`, because
+    /// the API answers 400 for fields it does not know.
     #[test]
-    fn the_decision_provider_keeps_its_endpoint_and_drops_the_removed_knobs() {
+    fn the_decision_provider_keeps_its_endpoint_and_vendor_and_drops_removed_knobs() {
         let mut c = json!({
             "systemone": {
                 "provider": "systemone",
@@ -537,7 +540,21 @@ mod decision_key_tests {
         );
         assert_eq!(conf["noul_threshold"], json!(0.4));
         assert!(conf.get("think_mode").is_none(), "{conf}");
-        assert!(conf.get("vendor").is_none(), "{conf}");
+        assert_eq!(conf["vendor"], json!("gemini"), "{conf}");
+
+        // The NVIDIA selector survives a save in the same way.
+        let mut n = json!({
+            "systemone": {
+                "provider": "systemone",
+                "config": {"vendor": "nvidia", "base_url": "https://integrate.api.nvidia.com"}
+            }
+        });
+        drop_stale_base_urls(&mut n);
+        assert_eq!(n["systemone"]["config"]["vendor"], json!("nvidia"));
+        assert_eq!(
+            n["systemone"]["config"]["base_url"],
+            json!("https://integrate.api.nvidia.com")
+        );
     }
 }
 
